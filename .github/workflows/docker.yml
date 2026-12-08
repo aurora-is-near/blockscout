@@ -1,0 +1,61 @@
+name: Docker Image
+
+# Temporary migration build. Publishes only <version>-migrate and a sha tag.
+# Does not publish latest, mainnet, testnet, or silos.
+on:
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  MIGRATE_VERSION: "11.0.2"
+
+jobs:
+  build-and-push:
+    runs-on: runs-on=${{ github.run_id }}/family=c5a.2xlarge+c6a.2xlarge/image=ubuntu24-full-x64
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve migrate tag
+        id: channel
+        run: |
+          set -euo pipefail
+          VERSION="${MIGRATE_VERSION}"
+          SHA_TAG="sha-$(git rev-parse --short=12 HEAD)"
+          IMAGE="${REGISTRY}/${IMAGE_NAME}"
+          TAG="${VERSION}-migrate"
+          TAGS="${IMAGE}:${TAG},${IMAGE}:${SHA_TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "numeric=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.channel.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BLOCKSCOUT_VERSION=${{ steps.channel.outputs.numeric }}
+            RELEASE_VERSION=${{ steps.channel.outputs.numeric }}
