@@ -215,7 +215,9 @@ defmodule EthereumJSONRPC.Receipt do
           "gasUsed" => gas_used,
           "contractAddress" => created_contract_address_hash,
           "transactionHash" => transaction_hash,
-          "transactionIndex" => transaction_index
+          "transactionIndex" => transaction_index,
+          "nearReceiptHash" => near_receipt_hash,
+          "nearTransactionHash" => near_transaction_hash
         } = elixir
       ) do
     status = elixir_to_status(elixir)
@@ -226,7 +228,9 @@ defmodule EthereumJSONRPC.Receipt do
       created_contract_address_hash: created_contract_address_hash,
       status: status,
       transaction_hash: transaction_hash,
-      transaction_index: transaction_index
+      transaction_index: transaction_index,
+      near_receipt_hash: near_receipt_hash,
+      near_transaction_hash: near_transaction_hash
     }
     |> maybe_append_gas_price(elixir)
   end
@@ -405,7 +409,7 @@ defmodule EthereumJSONRPC.Receipt do
   # hash format
   # gas is passed in from the `t:EthereumJSONRPC.Transaction.params/0` to allow pre-Byzantium status to be derived
   defp entry_to_elixir({key, _} = entry)
-       when key in ~w(blockHash contractAddress from gas logsBloom root to transactionHash
+       when key in ~w(blockHash nearTransactionHash nearReceiptHash contractAddress from gas logsBloom root to transactionHash
                       revertReason type l1FeeScalar),
        do: {:ok, entry}
 
@@ -423,6 +427,9 @@ defmodule EthereumJSONRPC.Receipt do
 
     {:ok, {key, result}}
   end
+
+  defp entry_to_elixir({"nearReceiptHash" = key, value}), do: {:ok, {key, value}}
+  defp entry_to_elixir({"nearTransactionHash" = key, value}), do: {:ok, {key, value}}
 
   defp entry_to_elixir({"logs" = key, logs}) do
     {:ok, {key, Logs.to_elixir(logs)}}

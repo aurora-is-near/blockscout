@@ -252,6 +252,8 @@ defmodule Explorer.Chain.Transaction.Schema do
         field(:type, :integer)
         field(:has_error_in_internal_transactions, :boolean)
         field(:has_token_transfers, :boolean, virtual: true)
+        field(:near_receipt_hash, :string)
+        field(:near_transaction_hash, :string)
 
         # stability virtual fields
         field(:transaction_fee_log, :any, virtual: true)
@@ -368,7 +370,7 @@ defmodule Explorer.Chain.Transaction do
                      block_consensus block_timestamp created_contract_address_hash
                      cumulative_gas_used earliest_processing_start error gas_price
                      gas_used index created_contract_code_indexed_at status
-                     to_address_hash revert_reason type has_error_in_internal_transactions r s v)a
+                     to_address_hash revert_reason type has_error_in_internal_transactions r s v near_receipt_hash near_transaction_hash)a
 
   @chain_type_optional_attrs (case @chain_type do
                                 :optimism ->
@@ -1696,6 +1698,7 @@ defmodule Explorer.Chain.Transaction do
     options
     |> address_to_transactions_tasks_query(false, old_ui?)
     |> not_dropped_or_replaced_transactions()
+    |> not_pending_transactions()
     |> Chain.join_associations(necessity_by_association)
     |> put_has_token_transfers_to_transaction(old_ui?)
     |> matching_address_queries_list(direction, address_hash, sorting_options)

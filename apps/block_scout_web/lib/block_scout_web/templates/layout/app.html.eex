@@ -105,7 +105,7 @@
       <main class="js-ad-dependant-pt pt-5">
         <%= @inner_content %>
       </main>
-      <%= render BlockScoutWeb.LayoutView, "_footer.html", assigns %>
+      <%= render BlockScoutWeb.LayoutView, "_aurora_footer.html", assigns %>
     </div>
     <%= if (
       Phoenix.Controller.view_module(@conn) != Elixir.BlockScoutWeb.ChainView &&

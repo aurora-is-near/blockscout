@@ -346,8 +346,11 @@ defmodule EthereumJSONRPC.Receipts do
   defp modify_response(%{id: id, result: receipt}, id_to_transaction_params) when is_map(id_to_transaction_params) do
     %{gas: gas} = Map.fetch!(id_to_transaction_params, id)
 
-    # gas from the transaction is needed for pre-Byzantium derived status
-    {:ok, Map.put(receipt, "gas", gas)}
+    receipt
+    |> Map.put("gas", gas)
+    |> convert_hash("nearReceiptHash")
+    |> convert_hash("nearTransactionHash")
+    |> (&{:ok, &1}).()
   end
 
   # The list of receipts is returned by `eth_getBlockReceipts`
@@ -370,6 +373,14 @@ defmodule EthereumJSONRPC.Receipts do
   defp modify_response(%{id: id, error: reason}, request_ids) when is_list(request_ids) do
     annotated_reason = Map.put(reason, :data, id)
     {:error, annotated_reason}
+  end
+
+  defp convert_hash(receipt, key) do
+    hash_hex = receipt[key] |> String.slice(2..-1//1)
+    hash_bin = Base.decode16!(hash_hex, case: :lower)
+    hash_base58 = Base58.encode(hash_bin)
+
+    Map.put(receipt, key, hash_base58)
   end
 
   # Verifies that a block number matches the request ID

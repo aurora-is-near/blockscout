@@ -1,6 +1,7 @@
 <div class='dashboard-banner-container' data-page="chain-details">
   <div class="container">
     <div class="dashboard-banner">
+      <%= if System.get_env("SHOW_PRICE_CHART", "true") != "false" do %>
       <!-- Graph and legend -->
       <div class="dashboard-banner-network-graph">
         <!-- Graph -->
@@ -91,6 +92,7 @@
           <% end %>
         </div>
       </div>
+      <% end %>
       <!-- Stats -->
       <div class="dashboard-banner-network-plain-container">
         <div class="dashboard-banner-network-stats">

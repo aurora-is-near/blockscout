@@ -27,7 +27,7 @@ defmodule EthereumJSONRPC.MixProject do
   def application do
     [
       mod: {EthereumJSONRPC.Application, []},
-      extra_applications: [:logger, :tesla]
+      extra_applications: [:logger, :tesla, :b58]
     ]
   end
 
@@ -87,6 +87,7 @@ defmodule EthereumJSONRPC.MixProject do
       {:decorator, "~> 1.4"},
       {:hackney, "~> 1.18"},
       {:poolboy, "~> 1.5.2"},
+      {:b58, "~> 1.0.2"},
       {:utils, in_umbrella: true},
       {:websockex, "~> 0.5.0"}
     ]
