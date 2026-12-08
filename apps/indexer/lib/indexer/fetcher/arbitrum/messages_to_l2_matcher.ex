@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.MessagesToL2Matcher do
   @moduledoc """
   Matches and processes L1-to-L2 messages in the Arbitrum protocol.
@@ -23,8 +24,6 @@ defmodule Indexer.Fetcher.Arbitrum.MessagesToL2Matcher do
   use Spandex.Decorators
 
   import Indexer.Fetcher.Arbitrum.Utils.Logging, only: [log_info: 1]
-
-  require Logger
 
   alias Indexer.BufferedTask
   alias Indexer.Fetcher.Arbitrum.MessagesToL2Matcher.Supervisor, as: MessagesToL2MatcherSupervisor

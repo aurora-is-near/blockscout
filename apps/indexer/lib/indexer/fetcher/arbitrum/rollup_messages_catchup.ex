@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.RollupMessagesCatchup do
   @moduledoc """
   Manages the catch-up process for historical rollup messages between Layer 1 (L1)
@@ -64,8 +65,6 @@ defmodule Indexer.Fetcher.Arbitrum.RollupMessagesCatchup do
   alias EthereumJSONRPC.Utility.RangesHelper
   alias Indexer.Fetcher.Arbitrum.Utils.Db.Common, as: DbCommon
   alias Indexer.Fetcher.Arbitrum.Workers.HistoricalMessagesOnL2
-
-  require Logger
 
   @wait_for_new_block_delay 15
   @release_cpu_delay 2

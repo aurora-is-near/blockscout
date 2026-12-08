@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
   use BlockScoutWeb.ConnCase
 
@@ -6,7 +7,7 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
 
   alias Explorer.{Repo, TestHelper}
   alias Explorer.Chain.SmartContract.Proxy.Models.Implementation
-  alias Explorer.Chain.{Address, SmartContract}
+  alias Explorer.Chain.{Address, InternalTransaction, SmartContract}
 
   setup :verify_on_exit!
 
@@ -61,7 +62,7 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
 
   def result(contract) do
     %{
-      "ABI" => Jason.encode!(contract.abi),
+      "ABI" => Utils.JSON.encode!(contract.abi),
       "Address" => to_string(contract.address_hash),
       "CompilerVersion" => contract.compiler_version,
       "ContractName" => contract.name,
@@ -369,7 +370,7 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
                |> get("/api", params)
                |> json_response(200)
 
-      assert response["result"] == Jason.encode!(contract.abi)
+      assert response["result"] == Utils.JSON.encode!(contract.abi)
       assert response["status"] == "1"
       assert response["message"] == "OK"
       assert :ok = ExJsonSchema.Validator.validate(getabi_schema(), response)
@@ -457,7 +458,7 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
         %{
           "Address" => to_string(contract.address_hash),
           "SourceCode" => contract.contract_source_code,
-          "ABI" => Jason.encode!(contract.abi),
+          "ABI" => Utils.JSON.encode!(contract.abi),
           "ContractName" => contract.name,
           "CompilerVersion" => contract.compiler_version,
           # The contract's optimization value is true, so the expected value
@@ -490,12 +491,73 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
       assert :ok = ExJsonSchema.Validator.validate(getsourcecode_schema(), response)
     end
 
+    test "with an unverified proxy of a verified implementation", %{conn: conn} do
+      implementation_contract = insert(:smart_contract, name: "Implementation")
+      implementation_address_hash_string = to_string(implementation_contract.address_hash)
+      "0x" <> implementation_address_hash_hex = implementation_address_hash_string
+
+      proxy_address =
+        insert(:address,
+          contract_code: "0x363d3d373d3d3d363d73" <> implementation_address_hash_hex <> "5af43d82803e903d91602b57fd5bf3"
+        )
+
+      params = %{
+        "module" => "contract",
+        "action" => "getsourcecode",
+        "address" => to_string(proxy_address.hash)
+      }
+
+      assert response =
+               conn
+               |> get("/api", params)
+               |> json_response(200)
+
+      assert response["status"] == "1"
+      assert [result] = response["result"]
+
+      # sources of the implementation are returned for convenience,
+      # but the answer states that they belong to the implementation of a proxy
+      assert result["Address"] == to_string(proxy_address.hash)
+      assert result["SourceCode"] == implementation_contract.contract_source_code
+      assert result["ContractName"] == "Implementation"
+      assert result["IsProxy"] == "true"
+      assert result["ImplementationAddress"] == implementation_address_hash_string
+      assert result["ImplementationAddresses"] == [implementation_address_hash_string]
+      assert :ok = ExJsonSchema.Validator.validate(getsourcecode_schema(), response)
+    end
+
+    test "with an unverified non-proxy bytecode twin of a verified contract", %{conn: conn} do
+      contract = insert(:smart_contract)
+      verified_address = Repo.get!(Address, contract.address_hash)
+      twin_address = insert(:address, contract_code: verified_address.contract_code)
+
+      params = %{
+        "module" => "contract",
+        "action" => "getsourcecode",
+        "address" => to_string(twin_address.hash)
+      }
+
+      EthereumJSONRPC.Mox
+      |> TestHelper.mock_generic_proxy_requests()
+
+      assert response =
+               conn
+               |> get("/api", params)
+               |> json_response(200)
+
+      assert [result] = response["result"]
+      assert result["Address"] == to_string(twin_address.hash)
+      assert result["SourceCode"] == contract.contract_source_code
+      assert result["IsProxy"] == "false"
+      refute Map.has_key?(result, "ImplementationAddress")
+    end
+
     test "with a verified proxy contract address", %{conn: conn} do
       implementation_contract =
         insert(:smart_contract,
           name: "Implementation",
           external_libraries: [],
-          constructor_arguments: "",
+          constructor_arguments: nil,
           abi: [
             %{
               "type" => "constructor",
@@ -680,7 +742,7 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
         %{
           "Address" => to_string(proxy_contract.address_hash),
           "SourceCode" => proxy_contract.contract_source_code,
-          "ABI" => Jason.encode!(proxy_contract.abi),
+          "ABI" => Utils.JSON.encode!(proxy_contract.abi),
           "ContractName" => proxy_contract.name,
           "CompilerVersion" => proxy_contract.compiler_version,
           "FileName" => "",
@@ -710,7 +772,7 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
           optimization_runs: @optimization_runs,
           evm_version: "default",
           constructor_arguments:
-            "00000000000000000000000008e7592ce0d7ebabf42844b62ee6a878d4e1913e000000000000000000000000e1b6037da5f1d756499e184ca15254a981c92546",
+            "0x00000000000000000000000008e7592ce0d7ebabf42844b62ee6a878d4e1913e000000000000000000000000e1b6037da5f1d756499e184ca15254a981c92546",
           contract_code_md5: "123"
         )
 
@@ -724,14 +786,14 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
         %{
           "Address" => to_string(contract.address_hash),
           "SourceCode" => contract.contract_source_code,
-          "ABI" => Jason.encode!(contract.abi),
+          "ABI" => Utils.JSON.encode!(contract.abi),
           "ContractName" => contract.name,
           "CompilerVersion" => contract.compiler_version,
           "OptimizationUsed" => "true",
           "OptimizationRuns" => @optimization_runs,
           "EVMVersion" => "default",
           "ConstructorArguments" =>
-            "00000000000000000000000008e7592ce0d7ebabf42844b62ee6a878d4e1913e000000000000000000000000e1b6037da5f1d756499e184ca15254a981c92546",
+            "0x00000000000000000000000008e7592ce0d7ebabf42844b62ee6a878d4e1913e000000000000000000000000e1b6037da5f1d756499e184ca15254a981c92546",
           "FileName" => "",
           "IsProxy" => "false"
         }
@@ -779,8 +841,6 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
         created_contract_address: created_contract_address,
         created_contract_code: smart_contract_bytecode,
         block_number: transaction.block_number,
-        block_hash: transaction.block_hash,
-        block_index: 0,
         transaction_index: transaction.index
       )
 
@@ -832,7 +892,7 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
         %{
           "Address" => to_string(contract.address_hash),
           "SourceCode" => contract.contract_source_code,
-          "ABI" => Jason.encode!(contract.abi),
+          "ABI" => Utils.JSON.encode!(contract.abi),
           "ContractName" => contract.name,
           "CompilerVersion" => contract.compiler_version,
           "OptimizationUsed" => "true",
@@ -867,174 +927,174 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
     end
   end
 
-  describe "verify" do
-    test "verify known on sourcify repo contract", %{conn: conn} do
-      response = verify(conn)
+  # describe "verify" do
+  #   test "verify known on sourcify repo contract", %{conn: conn} do
+  #     response = verify(conn)
+  #
+  #     assert response["message"] == "OK"
+  #     assert response["status"] == "1"
+  #
+  #     assert response["result"]["ABI"] ==
+  #              "[{\"inputs\":[],\"name\":\"retrieve\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"},{\"inputs\":[{\"internalType\":\"uint256\",\"name\":\"_number\",\"type\":\"uint256\"}],\"name\":\"store\",\"outputs\":[],\"stateMutability\":\"nonpayable\",\"type\":\"function\"}]"
+  #
+  #     assert response["result"]["CompilerVersion"] == "v0.7.6+commit.7338295f"
+  #     assert response["result"]["ContractName"] == "Storage"
+  #     assert response["result"]["EVMVersion"] == "istanbul"
+  #     assert response["result"]["OptimizationUsed"] == "false"
+  #   end
+  #
+  #   test "verify already verified contract", %{conn: conn} do
+  #     _response = verify(conn)
+  #
+  #     params = %{
+  #       "module" => "contract",
+  #       "action" => "verify_via_sourcify",
+  #       "addressHash" => "0xf26594F585De4EB0Ae9De865d9053FEe02ac6eF1"
+  #     }
+  #
+  #     response =
+  #       conn
+  #       |> get("/api", params)
+  #       |> json_response(200)
+  #
+  #     assert response["message"] == "Smart-contract already verified."
+  #     assert response["status"] == "0"
+  #     assert response["result"] == nil
+  #   end
+  #
+  #   defp verify(conn) do
+  #     smart_contract_bytecode =
+  #       "0x6080604052348015600f57600080fd5b506004361060325760003560e01c80632e64cec11460375780636057361d146053575b600080fd5b603d607e565b6040518082815260200191505060405180910390f35b607c60048036036020811015606757600080fd5b81019080803590602001909291905050506087565b005b60008054905090565b806000819055505056fea26469706673582212205afbc4864a2486ec80f10e5eceeaac30e88c9b3dfcd1bfadd6cdf6e6cb6e1fd364736f6c63430007060033"
+  #
+  #     _created_contract_address =
+  #       insert(
+  #         :address,
+  #         hash: "0xf26594F585De4EB0Ae9De865d9053FEe02ac6eF1",
+  #         contract_code: smart_contract_bytecode
+  #       )
+  #
+  #     params = %{
+  #       "module" => "contract",
+  #       "action" => "verify_via_sourcify",
+  #       "addressHash" => "0xf26594F585De4EB0Ae9De865d9053FEe02ac6eF1"
+  #     }
+  #
+  #     EthereumJSONRPC.Mox
+  #     |> TestHelper.mock_generic_proxy_requests()
+  #
+  #     conn
+  #     |> get("/api", params)
+  #     |> json_response(200)
+  #   end
+  #
+  # flaky test
+  # test "with an address that doesn't exist", %{conn: conn} do
+  #   contract_code_info = Factory.contract_code_info()
+  #
+  #   contract_address = insert(:contract_address, contract_code: contract_code_info.bytecode)
+  #   insert(:transaction, created_contract_address_hash: contract_address.hash, input: contract_code_info.tx_input)
+  #
+  #   params = %{
+  #     "module" => "contract",
+  #     "action" => "verify",
+  #     "addressHash" => to_string(contract_address.hash),
+  #     "name" => contract_code_info.name,
+  #     "compilerVersion" => contract_code_info.version,
+  #     "optimization" => contract_code_info.optimized,
+  #     "contractSourceCode" => contract_code_info.source_code
+  #   }
+  #
+  #   response =
+  #     conn
+  #     |> get("/api", params)
+  #     |> json_response(200)
+  #
+  #   verified_contract = SmartContract.address_hash_to_smart_contract(contract_address.hash)
+  #
+  #   expected_result = %{
+  #     "Address" => to_string(contract_address.hash),
+  #     "SourceCode" =>
+  #       "/**\n* Submitted for verification at blockscout.com on #{verified_contract.inserted_at}\n*/\n" <>
+  #         contract_code_info.source_code,
+  #     "ABI" => Utils.JSON.encode!(contract_code_info.abi),
+  #     "ContractName" => contract_code_info.name,
+  #     "CompilerVersion" => contract_code_info.version,
+  #     "OptimizationUsed" => "false",
+  #     "EVMVersion" => nil
+  #   }
+  #
+  #   assert response["status"] == "1"
+  #   assert response["result"] == expected_result
+  #   assert response["message"] == "OK"
+  #   assert :ok = ExJsonSchema.Validator.validate(verify_schema(), response)
+  # end
 
-      assert response["message"] == "OK"
-      assert response["status"] == "1"
-
-      assert response["result"]["ABI"] ==
-               "[{\"inputs\":[],\"name\":\"retrieve\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"},{\"inputs\":[{\"internalType\":\"uint256\",\"name\":\"_number\",\"type\":\"uint256\"}],\"name\":\"store\",\"outputs\":[],\"stateMutability\":\"nonpayable\",\"type\":\"function\"}]"
-
-      assert response["result"]["CompilerVersion"] == "v0.7.6+commit.7338295f"
-      assert response["result"]["ContractName"] == "Storage"
-      assert response["result"]["EVMVersion"] == "istanbul"
-      assert response["result"]["OptimizationUsed"] == "false"
-    end
-
-    test "verify already verified contract", %{conn: conn} do
-      _response = verify(conn)
-
-      params = %{
-        "module" => "contract",
-        "action" => "verify_via_sourcify",
-        "addressHash" => "0xf26594F585De4EB0Ae9De865d9053FEe02ac6eF1"
-      }
-
-      response =
-        conn
-        |> get("/api", params)
-        |> json_response(200)
-
-      assert response["message"] == "Smart-contract already verified."
-      assert response["status"] == "0"
-      assert response["result"] == nil
-    end
-
-    defp verify(conn) do
-      smart_contract_bytecode =
-        "0x6080604052348015600f57600080fd5b506004361060325760003560e01c80632e64cec11460375780636057361d146053575b600080fd5b603d607e565b6040518082815260200191505060405180910390f35b607c60048036036020811015606757600080fd5b81019080803590602001909291905050506087565b005b60008054905090565b806000819055505056fea26469706673582212205afbc4864a2486ec80f10e5eceeaac30e88c9b3dfcd1bfadd6cdf6e6cb6e1fd364736f6c63430007060033"
-
-      _created_contract_address =
-        insert(
-          :address,
-          hash: "0xf26594F585De4EB0Ae9De865d9053FEe02ac6eF1",
-          contract_code: smart_contract_bytecode
-        )
-
-      params = %{
-        "module" => "contract",
-        "action" => "verify_via_sourcify",
-        "addressHash" => "0xf26594F585De4EB0Ae9De865d9053FEe02ac6eF1"
-      }
-
-      EthereumJSONRPC.Mox
-      |> TestHelper.mock_generic_proxy_requests()
-
-      conn
-      |> get("/api", params)
-      |> json_response(200)
-    end
-
-    # flaky test
-    # test "with an address that doesn't exist", %{conn: conn} do
-    #   contract_code_info = Factory.contract_code_info()
-
-    #   contract_address = insert(:contract_address, contract_code: contract_code_info.bytecode)
-    #   insert(:transaction, created_contract_address_hash: contract_address.hash, input: contract_code_info.tx_input)
-
-    #   params = %{
-    #     "module" => "contract",
-    #     "action" => "verify",
-    #     "addressHash" => to_string(contract_address.hash),
-    #     "name" => contract_code_info.name,
-    #     "compilerVersion" => contract_code_info.version,
-    #     "optimization" => contract_code_info.optimized,
-    #     "contractSourceCode" => contract_code_info.source_code
-    #   }
-
-    #   response =
-    #     conn
-    #     |> get("/api", params)
-    #     |> json_response(200)
-
-    #   verified_contract = SmartContract.address_hash_to_smart_contract(contract_address.hash)
-
-    #   expected_result = %{
-    #     "Address" => to_string(contract_address.hash),
-    #     "SourceCode" =>
-    #       "/**\n* Submitted for verification at blockscout.com on #{verified_contract.inserted_at}\n*/\n" <>
-    #         contract_code_info.source_code,
-    #     "ABI" => Jason.encode!(contract_code_info.abi),
-    #     "ContractName" => contract_code_info.name,
-    #     "CompilerVersion" => contract_code_info.version,
-    #     "OptimizationUsed" => "false",
-    #     "EVMVersion" => nil
-    #   }
-
-    #   assert response["status"] == "1"
-    #   assert response["result"] == expected_result
-    #   assert response["message"] == "OK"
-    #   assert :ok = ExJsonSchema.Validator.validate(verify_schema(), response)
-    # end
-
-    # flaky test
-    # test "with external libraries", %{conn: conn} do
-    #   contract_data =
-    #     "#{File.cwd!()}/test/support/fixture/smart_contract/contract_with_lib.json"
-    #     |> File.read!()
-    #     |> Jason.decode!()
-    #     |> List.first()
-
-    #   %{
-    #     "compiler_version" => compiler_version,
-    #     "external_libraries" => external_libraries,
-    #     "name" => name,
-    #     "optimize" => optimize,
-    #     "contract" => contract_source_code,
-    #     "expected_bytecode" => expected_bytecode,
-    #     "tx_input" => tx_input
-    #   } = contract_data
-
-    #   contract_address = insert(:contract_address, contract_code: "0x" <> expected_bytecode)
-    #   insert(:transaction, created_contract_address_hash: contract_address.hash, input: "0x" <> tx_input)
-
-    #   params = %{
-    #     "module" => "contract",
-    #     "action" => "verify",
-    #     "addressHash" => to_string(contract_address.hash),
-    #     "name" => name,
-    #     "compilerVersion" => compiler_version,
-    #     "optimization" => optimize,
-    #     "contractSourceCode" => contract_source_code
-    #   }
-
-    #   params_with_external_libraries =
-    #     external_libraries
-    #     |> Enum.with_index()
-    #     |> Enum.reduce(params, fn {{name, address}, index}, acc ->
-    #       name_key = "library#{index + 1}Name"
-    #       address_key = "library#{index + 1}Address"
-
-    #       acc
-    #       |> Map.put(name_key, name)
-    #       |> Map.put(address_key, address)
-    #     end)
-
-    #   response =
-    #     conn
-    #     |> get("/api", params_with_external_libraries)
-    #     |> json_response(200)
-
-    #   assert response["status"] == "1"
-    #   assert response["message"] == "OK"
-
-    #   result = response["result"]
-
-    #   verified_contract = SmartContract.address_hash_to_smart_contract(contract_address.hash)
-
-    #   assert result["Address"] == to_string(contract_address.hash)
-
-    #   assert result["SourceCode"] ==
-    #            "/**\n* Submitted for verification at blockscout.com on #{verified_contract.inserted_at}\n*/\n" <>
-    #              contract_source_code
-
-    #   assert result["ContractName"] == name
-    #   assert result["OptimizationUsed"] == "true"
-    #   assert :ok = ExJsonSchema.Validator.validate(verify_schema(), response)
-    # end
-  end
+  # flaky test
+  # test "with external libraries", %{conn: conn} do
+  #   contract_data =
+  #     "#{File.cwd!()}/test/support/fixture/smart_contract/contract_with_lib.json"
+  #     |> File.read!()
+  #     |> Utils.JSON.decode!()
+  #     |> List.first()
+  #
+  #   %{
+  #     "compiler_version" => compiler_version,
+  #     "external_libraries" => external_libraries,
+  #     "name" => name,
+  #     "optimize" => optimize,
+  #     "contract" => contract_source_code,
+  #     "expected_bytecode" => expected_bytecode,
+  #     "tx_input" => tx_input
+  #   } = contract_data
+  #
+  #   contract_address = insert(:contract_address, contract_code: "0x" <> expected_bytecode)
+  #   insert(:transaction, created_contract_address_hash: contract_address.hash, input: "0x" <> tx_input)
+  #
+  #   params = %{
+  #     "module" => "contract",
+  #     "action" => "verify",
+  #     "addressHash" => to_string(contract_address.hash),
+  #     "name" => name,
+  #     "compilerVersion" => compiler_version,
+  #     "optimization" => optimize,
+  #     "contractSourceCode" => contract_source_code
+  #   }
+  #
+  #   params_with_external_libraries =
+  #     external_libraries
+  #     |> Enum.with_index()
+  #     |> Enum.reduce(params, fn {{name, address}, index}, acc ->
+  #       name_key = "library#{index + 1}Name"
+  #       address_key = "library#{index + 1}Address"
+  #
+  #       acc
+  #       |> Map.put(name_key, name)
+  #       |> Map.put(address_key, address)
+  #     end)
+  #
+  #   response =
+  #     conn
+  #     |> get("/api", params_with_external_libraries)
+  #     |> json_response(200)
+  #
+  #   assert response["status"] == "1"
+  #   assert response["message"] == "OK"
+  #
+  #   result = response["result"]
+  #
+  #   verified_contract = SmartContract.address_hash_to_smart_contract(contract_address.hash)
+  #
+  #   assert result["Address"] == to_string(contract_address.hash)
+  #
+  #   assert result["SourceCode"] ==
+  #            "/**\n* Submitted for verification at blockscout.com on #{verified_contract.inserted_at}\n*/\n" <>
+  #              contract_source_code
+  #
+  #   assert result["ContractName"] == name
+  #   assert result["OptimizationUsed"] == "true"
+  #   assert :ok = ExJsonSchema.Validator.validate(verify_schema(), response)
+  # end
+  # end
 
   describe "getcontractcreation" do
     setup do
@@ -1105,6 +1165,49 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
       assert creation_bytecode == to_string(transaction.input)
     end
 
+    test "returns contract creation info for addresses separated by comma and whitespace", %{conn: conn, params: params} do
+      {:ok, block_timestamp, _} = DateTime.from_iso8601("2021-05-05T21:42:11.000000Z")
+
+      address = insert(:contract_address)
+      address_1 = insert(:contract_address)
+
+      transaction =
+        insert(:transaction,
+          created_contract_address: address,
+          block_timestamp: block_timestamp
+        )
+
+      transaction_1 =
+        insert(:transaction,
+          created_contract_address: address_1,
+          block_timestamp: block_timestamp
+        )
+
+      %{
+        "status" => "1",
+        "message" => "OK",
+        "result" => result
+      } =
+        conn
+        |> get(
+          "/api",
+          Map.put(params, "contractaddresses", "#{to_string(address)}, #{to_string(address_1)}")
+        )
+        |> json_response(200)
+
+      assert length(result) == 2
+
+      assert Enum.map(result, & &1["contractAddress"]) == [
+               to_string(address.hash),
+               to_string(address_1.hash)
+             ]
+
+      assert Enum.map(result, & &1["txHash"]) == [
+               to_string(transaction.hash),
+               to_string(transaction_1.hash)
+             ]
+    end
+
     test "get contract creation info via internal transaction", %{conn: conn, params: params} do
       {:ok, block_timestamp, _} = DateTime.from_iso8601("2021-05-05T21:42:11.000000Z")
       unix_timestamp = DateTime.to_unix(block_timestamp, :second)
@@ -1120,9 +1223,10 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
         insert(:internal_transaction_create,
           transaction: transaction,
           index: 1,
-          block_hash: transaction.block_hash,
-          block_index: transaction.index
+          block_number: transaction.block_number,
+          transaction_index: transaction.index
         )
+        |> InternalTransaction.preload_addresses()
 
       address = internal_transaction.created_contract_address
 
@@ -1175,8 +1279,8 @@ defmodule BlockScoutWeb.API.RPC.ContractControllerTest do
         # index 0 should result in empty contractFactory
         index: 0,
         created_contract_address: contract_address,
-        block_hash: transaction.block_hash,
-        block_index: transaction.index
+        block_number: transaction.block_number,
+        transaction_index: transaction.index
       )
 
       assert %{

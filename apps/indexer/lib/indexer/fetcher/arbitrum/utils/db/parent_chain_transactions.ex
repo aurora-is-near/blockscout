@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.Utils.Db.ParentChainTransactions do
   @moduledoc """
     Manages database operations for Arbitrum L1 (parent chain) lifecycle transactions.
@@ -19,8 +20,6 @@ defmodule Indexer.Fetcher.Arbitrum.Utils.Db.ParentChainTransactions do
   alias Explorer.Chain.Arbitrum.Reader.Indexer.ParentChainTransactions, as: Reader
   alias Explorer.Chain.Block, as: FullBlock
   alias Indexer.Fetcher.Arbitrum.Utils.Db.Tools, as: DbTools
-
-  require Logger
 
   @doc """
     Indexes L1 transactions provided in the input map. For transactions that

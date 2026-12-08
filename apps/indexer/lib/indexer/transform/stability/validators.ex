@@ -1,9 +1,8 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Transform.Stability.Validators do
   @moduledoc """
   Helper functions for transforming blocks into stability validator counter updates.
   """
-
-  require Logger
 
   @doc """
   Returns a list of validator counter updates given a list of blocks.

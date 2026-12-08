@@ -1,5 +1,7 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Transform.AddressCoinBalancesTest do
-  use ExUnit.Case, async: true
+  use Explorer.DataCase, async: true
+  use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
 
   alias Explorer.Factory
   alias Indexer.Transform.AddressCoinBalances
@@ -77,7 +79,7 @@ defmodule Indexer.Transform.AddressCoinBalancesTest do
 
       params_set = AddressCoinBalances.params_set(%{internal_transactions_params: [internal_transaction_params]})
 
-      assert MapSet.size(params_set) == 1
+      assert MapSet.size(params_set) == 2
       assert MapSet.member?(params_set, %{address_hash: created_contract_address_hash, block_number: block_number})
     end
 
@@ -243,6 +245,121 @@ defmodule Indexer.Transform.AddressCoinBalancesTest do
       assert MapSet.size(params_set) == 2
       assert MapSet.member?(params_set, %{address_hash: from_address_hash, block_number: block_number})
       assert MapSet.member?(params_set, %{address_hash: to_address_hash, block_number: block_number})
+    end
+  end
+
+  if @chain_type == :eden do
+    describe "params_set/1 transactions_params on Eden chain" do
+      test "with sponsored transaction extracts fee_payer_address_hash" do
+        block_number = 1
+
+        from_address_hash = to_string(Factory.address_hash())
+        fee_payer_address_hash = to_string(Factory.address_hash())
+
+        transaction_params =
+          :transaction
+          |> Factory.params_for()
+          |> Map.put(:block_number, block_number)
+          |> Map.put(:from_address_hash, from_address_hash)
+          |> Map.put(:fee_payer_address_hash, fee_payer_address_hash)
+
+        params_set = AddressCoinBalances.params_set(%{transactions_params: [transaction_params]})
+
+        assert MapSet.size(params_set) == 2
+        assert MapSet.member?(params_set, %{address_hash: from_address_hash, block_number: block_number})
+        assert MapSet.member?(params_set, %{address_hash: fee_payer_address_hash, block_number: block_number})
+      end
+
+      test "with sponsored transaction extracts the recipients of the batched calls" do
+        block_number = 1
+
+        from_address_hash = to_string(Factory.address_hash())
+        fee_payer_address_hash = to_string(Factory.address_hash())
+        first_call_address_hash = to_string(Factory.address_hash())
+        second_call_address_hash = to_string(Factory.address_hash())
+
+        transaction_params =
+          :transaction
+          |> Factory.params_for()
+          |> Map.put(:block_number, block_number)
+          |> Map.put(:from_address_hash, from_address_hash)
+          |> Map.put(:fee_payer_address_hash, fee_payer_address_hash)
+          |> Map.put(:calls, [
+            %{"to" => first_call_address_hash, "value" => 1, "input" => "0x"},
+            %{"to" => second_call_address_hash, "value" => 2, "input" => "0x"},
+            %{"to" => nil, "value" => 3, "input" => "0xc0ffee"},
+            %{"to" => "0xdeadbeef", "value" => 4, "input" => "0x"},
+            %{"to" => 12_345, "value" => 5, "input" => "0x"}
+          ])
+
+        params_set = AddressCoinBalances.params_set(%{transactions_params: [transaction_params]})
+
+        assert MapSet.size(params_set) == 4
+        assert MapSet.member?(params_set, %{address_hash: from_address_hash, block_number: block_number})
+        assert MapSet.member?(params_set, %{address_hash: fee_payer_address_hash, block_number: block_number})
+        assert MapSet.member?(params_set, %{address_hash: first_call_address_hash, block_number: block_number})
+        assert MapSet.member?(params_set, %{address_hash: second_call_address_hash, block_number: block_number})
+      end
+
+      test "with regular transaction extracts nothing extra" do
+        block_number = 1
+
+        from_address_hash = to_string(Factory.address_hash())
+
+        transaction_params =
+          :transaction
+          |> Factory.params_for()
+          |> Map.put(:block_number, block_number)
+          |> Map.put(:from_address_hash, from_address_hash)
+          |> Map.put(:fee_payer_address_hash, nil)
+          |> Map.put(:calls, nil)
+
+        params_set = AddressCoinBalances.params_set(%{transactions_params: [transaction_params]})
+
+        assert MapSet.size(params_set) == 1
+        assert MapSet.member?(params_set, %{address_hash: from_address_hash, block_number: block_number})
+      end
+    end
+  end
+
+  if @chain_type == :arc do
+    describe "params_set/1 logs_params on Arc chain" do
+      test "with EIP-7708 Transfer queues non-burn from_address and to_address for coin balances" do
+        from_address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        to_address = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        logs_params = [
+          %{
+            block_number: 100,
+            address_hash: Explorer.Chain.TokenTransfer.eip7708_system_address(),
+            first_topic: Explorer.Chain.TokenTransfer.constant(),
+            second_topic: "0x000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            third_topic: "0x000000000000000000000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          %{
+            block_number: 101,
+            address_hash: Explorer.Chain.TokenTransfer.eip7708_system_address(),
+            first_topic: Explorer.Chain.TokenTransfer.constant(),
+            second_topic: "0x0000000000000000000000000000000000000000000000000000000000000000",
+            third_topic: "0x000000000000000000000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          %{
+            block_number: 102,
+            address_hash: Explorer.Chain.TokenTransfer.eip7708_system_address(),
+            first_topic: Explorer.Chain.TokenTransfer.constant(),
+            second_topic: "0x000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            third_topic: "0x0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        ]
+
+        params_set = AddressCoinBalances.params_set(%{logs_params: logs_params})
+
+        assert MapSet.member?(params_set, %{address_hash: from_address, block_number: 100})
+        assert MapSet.member?(params_set, %{address_hash: to_address, block_number: 100})
+        assert MapSet.member?(params_set, %{address_hash: to_address, block_number: 101})
+        assert MapSet.member?(params_set, %{address_hash: from_address, block_number: 102})
+        assert MapSet.size(params_set) == 4
+      end
     end
   end
 end

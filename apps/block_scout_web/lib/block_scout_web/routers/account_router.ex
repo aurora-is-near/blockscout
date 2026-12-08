@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.Routers.AccountRouter do
   @moduledoc """
   Router for account-related requests
@@ -23,7 +24,7 @@ defmodule BlockScoutWeb.Routers.AccountRouter do
       length: 100_000,
       query_string_length: @max_query_string_length,
       pass: ["*/*"],
-      json_decoder: Poison
+      json_decoder: JSON
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :block_scout_web)
@@ -43,7 +44,7 @@ defmodule BlockScoutWeb.Routers.AccountRouter do
       length: 100_000,
       query_string_length: @max_query_string_length,
       pass: ["*/*"],
-      json_decoder: Poison
+      json_decoder: JSON
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :api_v2)
@@ -51,20 +52,24 @@ defmodule BlockScoutWeb.Routers.AccountRouter do
     plug(:fetch_session)
     plug(:protect_from_forgery)
     plug(CheckAccountAPI)
+    plug(OpenApiSpex.Plug.PutApiSpec, module: BlockScoutWeb.Specs.Private)
   end
 
-  pipeline :api_v2 do
+  pipeline :account_api_v2_no_protect_from_forgery do
+    plug(CheckAccountAPI)
+
     plug(
       Plug.Parsers,
       parsers: [:urlencoded, :multipart, :json],
       length: 20_000_000,
       query_string_length: @max_query_string_length,
       pass: ["*/*"],
-      json_decoder: Poison
+      json_decoder: JSON
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :api_v2)
     plug(:accepts, ["json"])
+    plug(OpenApiSpex.Plug.PutApiSpec, module: BlockScoutWeb.Specs.Private)
   end
 
   scope "/auth", BlockScoutWeb do
@@ -163,7 +168,7 @@ defmodule BlockScoutWeb.Routers.AccountRouter do
   end
 
   scope "/v2" do
-    pipe_through([:api_v2, :account_api_v2])
+    pipe_through(:account_api_v2)
 
     scope "/tags" do
       get("/address/:address_hash", TagsController, :tags_address)
@@ -173,9 +178,10 @@ defmodule BlockScoutWeb.Routers.AccountRouter do
   end
 
   scope "/v2" do
-    pipe_through(:api_v2)
+    pipe_through(:account_api_v2_no_protect_from_forgery)
 
     post("/authenticate_via_wallet", AuthenticateController, :authenticate_via_wallet)
+    get("/authenticate_via_dynamic", AuthenticateController, :authenticate_via_dynamic)
     post("/send_otp", AuthenticateController, :send_otp)
     post("/confirm_otp", AuthenticateController, :confirm_otp)
     get("/siwe_message", AuthenticateController, :siwe_message)

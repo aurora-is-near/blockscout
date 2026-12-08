@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Filecoin.NativeAddress do
   @moduledoc """
   Handles Filecoin addresses by parsing, validating, and converting them to and
@@ -38,7 +39,6 @@ defmodule Explorer.Chain.Filecoin.NativeAddress do
   """
 
   alias Explorer.Chain.Hash
-  alias Poison.Encoder.BitString
   alias Varint.LEB128
 
   use Ecto.Type
@@ -292,7 +292,7 @@ defmodule Explorer.Chain.Filecoin.NativeAddress do
   defp cast_base32_digits(digits) do
     with {:ok, bytes} <- Base.decode32(digits, case: :lower, padding: false),
          <<
-           payload::binary-size(byte_size(bytes) - @checksum_bytes_count),
+           payload::binary-size(byte_size(^bytes) - @checksum_bytes_count),
            checksum::binary-size(@checksum_bytes_count)
          >> <- bytes do
       {:ok, {payload, checksum}}
@@ -457,21 +457,11 @@ defmodule Explorer.Chain.Filecoin.NativeAddress do
     end
   end
 
-  defimpl Poison.Encoder do
-    def encode(hash, options) do
+  defimpl JSON.Encoder do
+    def encode(hash, encoder) do
       hash
       |> to_string()
-      |> BitString.encode(options)
-    end
-  end
-
-  defimpl Jason.Encoder do
-    alias Jason.Encode
-
-    def encode(hash, opts) do
-      hash
-      |> to_string()
-      |> Encode.string(opts)
+      |> JSON.Encoder.encode(encoder)
     end
   end
 end

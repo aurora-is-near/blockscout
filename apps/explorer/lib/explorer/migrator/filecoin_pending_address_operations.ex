@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.FilecoinPendingAddressOperations do
   @moduledoc """
   Creates a pending address operation for each address missing Filecoin address
@@ -64,6 +65,8 @@ defmodule Explorer.Migrator.FilecoinPendingAddressOperations do
       timeout: :infinity,
       timestamps: Import.timestamps()
     )
+
+    Enum.count(ordered_address_hashes)
   end
 
   @impl FillingMigration

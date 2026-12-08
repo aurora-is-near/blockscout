@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.SanitizeEmptyContractCodeAddresses do
   @moduledoc """
   Migration that sets contract code to `"0x"` for addresses where contract code
@@ -52,7 +53,9 @@ defmodule Explorer.Migrator.SanitizeEmptyContractCodeAddresses do
         update: [set: [contract_code: ^@empty_contract_code]]
       )
 
-    Repo.update_all(query, [], timeout: :infinity)
+    {count, _} = Repo.update_all(query, [], timeout: :infinity)
+
+    count
   end
 
   @impl FillingMigration

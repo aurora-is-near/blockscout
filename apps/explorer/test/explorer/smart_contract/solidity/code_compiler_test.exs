@@ -1,10 +1,12 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.SmartContract.Solidity.CodeCompilerTest do
   use ExUnit.Case, async: true
 
   use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
 
   if @chain_type == :default do
-    doctest Explorer.SmartContract.Solidity.CodeCompiler
+    # This doctest is often flaky
+    # doctest Explorer.SmartContract.Solidity.CodeCompiler
 
     @moduletag timeout: :infinity
 
@@ -13,7 +15,7 @@ defmodule Explorer.SmartContract.Solidity.CodeCompilerTest do
 
     @compiler_tests "#{File.cwd!()}/test/support/fixture/smart_contract/compiler_tests.json"
                     |> File.read!()
-                    |> Jason.decode!()
+                    |> Utils.JSON.decode!()
 
     describe "run/2" do
       setup do

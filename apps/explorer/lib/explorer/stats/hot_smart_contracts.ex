@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Stats.HotSmartContracts do
   @moduledoc """
   This module defines the HotSmartContracts schema and functions for aggregating and paginating hot contracts.
@@ -34,6 +35,22 @@ defmodule Explorer.Stats.HotSmartContracts do
     struct
     |> cast(params, [:date, :contract_address_hash, :transactions_count, :total_gas_used])
     |> validate_required([:date, :contract_address_hash, :transactions_count, :total_gas_used])
+  end
+
+  @doc """
+  Checks whether the Hot smart-contracts functionality is enabled.
+
+  The functionality is driven by `Indexer.Fetcher.Stats.HotSmartContracts`,
+  which is switched with the `INDEXER_DISABLE_HOT_SMART_CONTRACTS_FETCHER` env
+  variable. API endpoints must not query the database when it is disabled.
+
+  ## Returns
+  - `true` if the fetcher is enabled.
+  - `false` otherwise, including when the configuration is missing.
+  """
+  @spec enabled?() :: boolean()
+  def enabled? do
+    Application.get_env(:indexer, Indexer.Fetcher.Stats.HotSmartContracts.Supervisor)[:enabled] == true
   end
 
   @spec aggregate_hot_smart_contracts_for_date(Date.t(), keyword()) ::
@@ -137,7 +154,7 @@ defmodule Explorer.Stats.HotSmartContracts do
            BlockReaderGeneral.timestamp_to_block_number(now, :before, options[:api?] || false, true) do
       from_block
       |> aggregate_hot_smart_contracts_for_block_interval_query(to_block)
-      |> ExplorerHelper.maybe_hide_scam_addresses(:to_address_hash, options)
+      |> ExplorerHelper.maybe_hide_scam_addresses({:to_address, :hash}, options)
       |> SortingHelper.apply_sorting(sorting_options, default_sorting)
       |> SortingHelper.page_with_sorting(paging_options, sorting_options, default_sorting)
       |> Chain.select_repo(options).all()

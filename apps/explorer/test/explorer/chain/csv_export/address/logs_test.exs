@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Address.LogsTest do
   use Explorer.DataCase
 
@@ -28,6 +29,7 @@ defmodule Explorer.Chain.Address.LogsTest do
           address: address,
           index: 1,
           transaction: transaction,
+          transaction_index: transaction.index,
           block: transaction.block,
           block_number: transaction.block_number,
           data: "0x12",
@@ -44,7 +46,7 @@ defmodule Explorer.Chain.Address.LogsTest do
 
       [result] =
         address.hash
-        |> AddressLogsCsvExporter.export(from_period, to_period, [])
+        |> AddressLogsCsvExporter.export(from_period, to_period, [], nil, nil)
         |> Enum.to_list()
         |> Enum.drop(1)
         |> Enum.map(fn [
@@ -109,6 +111,7 @@ defmodule Explorer.Chain.Address.LogsTest do
           address: address,
           index: index,
           transaction: transaction,
+          transaction_index: transaction.index,
           block: transaction.block,
           block_number: transaction.block_number
         )
@@ -122,7 +125,7 @@ defmodule Explorer.Chain.Address.LogsTest do
 
       result =
         address.hash
-        |> AddressLogsCsvExporter.export(from_period, to_period, [])
+        |> AddressLogsCsvExporter.export(from_period, to_period, [], nil, nil)
         |> Enum.to_list()
         |> Enum.drop(1)
 

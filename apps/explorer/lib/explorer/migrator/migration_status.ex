@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.MigrationStatus do
   @moduledoc """
   Module is responsible for keeping the current status of background migrations.
@@ -129,21 +130,23 @@ defmodule Explorer.Migrator.MigrationStatus do
   @doc """
   Checks if there are any running heavy migrations except the current.
 
-  A heavy migration is identified by its name starting with "heavy_indexes_create_{table_name}" or "heavy_indexes_drop_{table_name}" prefixes.
+  A heavy migration is identified by its name starting with the
+  "heavy_indexes_{operation_type}_{table_name}" prefix, where the operation type is one of
+  "create", "drop", "rename", "vacuum" or "reindex".
   """
   @spec running_other_heavy_migration_for_table_exists?(Ecto.Queryable.t(), atom(), String.t()) :: boolean()
   def running_other_heavy_migration_for_table_exists?(query \\ __MODULE__, table_name, migration_name) do
-    heavy_migrations_create_prefix =
-      "#{HeavyDbIndexOperationHelper.heavy_db_operation_migration_name_prefix()}create_#{to_string(table_name)}%"
+    heavy_migration_for_table? =
+      Enum.reduce(~w(create drop rename vacuum reindex), dynamic(false), fn operation_type, acc ->
+        prefix =
+          "#{HeavyDbIndexOperationHelper.heavy_db_operation_migration_name_prefix()}#{operation_type}_#{table_name}%"
 
-    heavy_migrations_drop_prefix =
-      "#{HeavyDbIndexOperationHelper.heavy_db_operation_migration_name_prefix()}drop_#{to_string(table_name)}%"
+        dynamic([ms], ^acc or ilike(ms.migration_name, ^prefix))
+      end)
 
     query =
       from(ms in query,
-        where:
-          ilike(ms.migration_name, ^heavy_migrations_create_prefix) or
-            ilike(ms.migration_name, ^heavy_migrations_drop_prefix),
+        where: ^heavy_migration_for_table?,
         where: ms.migration_name != ^migration_name,
         where: ms.status == ^"started"
       )
@@ -167,6 +170,21 @@ defmodule Explorer.Migrator.MigrationStatus do
   def fetch_migration_statuses(migration_names) do
     migration_names
     |> fetch_migration_statuses_query()
+    |> Repo.all()
+  end
+
+  @doc """
+  Fetches all uncompleted migrations (status != 'completed').
+
+  ## Returns
+
+    - A list of uncompleted migration status structs.
+
+  """
+  @spec fetch_uncompleted_migrations() :: list(__MODULE__.t())
+  def fetch_uncompleted_migrations do
+    __MODULE__
+    |> where([ms], ms.status != "completed")
     |> Repo.all()
   end
 end

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.Workers.Batches.DiscoveryUtils do
   @moduledoc """
   Provides utility functions for batch discovery in Arbitrum rollups.
@@ -9,8 +10,6 @@ defmodule Indexer.Fetcher.Arbitrum.Workers.Batches.DiscoveryUtils do
 
   alias Indexer.Fetcher.Arbitrum.Utils.Db.Settlement, as: DbSettlement
   alias Indexer.Fetcher.Arbitrum.Utils.Rpc
-
-  require Logger
 
   @doc """
     Determines the block range for a batch using either message counts or neighboring batch information.

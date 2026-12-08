@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule RPCTranslatorForwarder do
   @moduledoc """
   Phoenix router limits forwarding,
@@ -24,10 +25,8 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
     reading_enabled: [:block_scout_web, [__MODULE__, :reading_enabled]],
     writing_enabled: [:block_scout_web, [__MODULE__, :writing_enabled]]
 
-  use Utils.RuntimeEnvHelper,
-    mud_enabled?: [:explorer, [Explorer.Chain.Mud, :enabled]]
-
   alias BlockScoutWeb.Routers.{
+    AccountRouter,
     AddressBadgesApiV2Router,
     APIKeyV2Router,
     SmartContractsApiV2Router,
@@ -35,8 +34,7 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
     UtilsApiV2Router
   }
 
-  alias BlockScoutWeb.Plug.{CheckApiV2, CheckFeature}
-  alias BlockScoutWeb.Routers.AccountRouter
+  alias BlockScoutWeb.Plug.CheckApiV2
 
   @max_query_string_length 5_000
 
@@ -54,7 +52,7 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
       length: 20_000_000,
       query_string_length: @max_query_string_length,
       pass: ["*/*"],
-      json_decoder: Poison
+      json_decoder: JSON
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :api)
@@ -68,7 +66,7 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
       parsers: [:urlencoded, :multipart, :json],
       query_string_length: @max_query_string_length,
       pass: ["*/*"],
-      json_decoder: Poison
+      json_decoder: JSON
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :api_v2)
@@ -76,7 +74,28 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
     plug(CheckApiV2)
     plug(:fetch_session)
     plug(:protect_from_forgery)
-    plug(OpenApiSpex.Plug.PutApiSpec, module: BlockScoutWeb.ApiSpec)
+    plug(OpenApiSpex.Plug.PutApiSpec, module: BlockScoutWeb.Specs.Public)
+  end
+
+  pipeline :api_v2_csv do
+    plug(
+      Plug.Parsers,
+      parsers: [:urlencoded, :multipart, :json],
+      query_string_length: @max_query_string_length,
+      pass: ["*/*"],
+      json_decoder: JSON
+    )
+
+    plug(BlockScoutWeb.Plug.Logger, application: :api_v2)
+    plug(:accepts, ["json", "csv"])
+    # CSV responses set their content type explicitly; keep JSON as the render
+    # format so error responses (404/422/403) render their JSON templates even
+    # when the client sends `Accept: application/csv`.
+    plug(:put_format, "json")
+    plug(CheckApiV2)
+    plug(:fetch_session)
+    plug(:protect_from_forgery)
+    plug(OpenApiSpex.Plug.PutApiSpec, module: BlockScoutWeb.Specs.Public)
   end
 
   pipeline :api_v2_no_session do
@@ -85,32 +104,31 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
       parsers: [:urlencoded, :multipart, :json],
       query_string_length: @max_query_string_length,
       pass: ["*/*"],
-      json_decoder: Poison
+      json_decoder: JSON
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :api_v2)
     plug(:accepts, ["json"])
     plug(CheckApiV2)
+    plug(OpenApiSpex.Plug.PutApiSpec, module: BlockScoutWeb.Specs.Public)
   end
 
   pipeline :api_v1_graphql do
     plug(
       Plug.Parsers,
       parsers: [:json, Absinthe.Plug.Parser],
-      json_decoder: Poison,
+      json_decoder: JSON,
       body_reader: {BlockScoutWeb.GraphQL.BodyReader, :read_body, []}
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :api)
     plug(:accepts, ["json"])
     plug(BlockScoutWeb.Plug.GraphQLSchemaIntrospection)
+    plug(:fetch_cookies)
+    plug(BlockScoutWeb.Plug.GraphQLContext)
   end
 
-  pipeline :mud do
-    plug(CheckFeature, feature_check: &mud_enabled?/0)
-  end
-
-  alias BlockScoutWeb.API.V2
+  alias BlockScoutWeb.API.{Legacy, V2}
 
   forward("/account", AccountRouter)
 
@@ -121,6 +139,7 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
     delete("/token-info", V2.ImportController, :delete_token_info)
 
     get("/smart-contracts/:address_hash_param", V2.ImportController, :try_to_search_contract)
+    post("/smart-contracts/:address_hash_param/audit-reports", V2.ImportController, :import_audit_report)
 
     if @chain_type == :optimism do
       post("/optimism/interop/", V2.OptimismController, :interop_import)
@@ -138,25 +157,25 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
     end
 
     scope "/config" do
+      get("/backend", V2.ConfigController, :backend)
       get("/backend-version", V2.ConfigController, :backend_version)
       get("/csv-export", V2.ConfigController, :csv_export)
       get("/indexer", V2.ConfigController, :indexer)
       get("/public-metrics", V2.ConfigController, :public_metrics)
       get("/smart-contracts/languages", V2.ConfigController, :languages_list)
+      get("/db-background-migrations", V2.ConfigController, :db_background_migrations)
 
       if @chain_identity == {:optimism, :celo} do
         get("/celo", V2.ConfigController, :celo)
       end
     end
 
+    get("/csv-exports/:uuid_param", V2.CsvExportController, :get_csv_export)
+
     scope "/transactions" do
       get("/", V2.TransactionController, :transactions)
       get("/watchlist", V2.TransactionController, :watchlist_transactions)
       get("/stats", V2.TransactionController, :stats)
-
-      if @chain_type == :polygon_zkevm do
-        get("/zkevm-batch/:batch_number_param", V2.TransactionController, :polygon_zkevm_batch)
-      end
 
       if @chain_type == :zksync do
         get("/zksync-batch/:batch_number_param", V2.TransactionController, :zksync_batch)
@@ -182,9 +201,12 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
       get("/:transaction_hash_param/token-transfers", V2.TransactionController, :token_transfers)
       get("/:transaction_hash_param/internal-transactions", V2.TransactionController, :internal_transactions)
       get("/:transaction_hash_param/logs", V2.TransactionController, :logs)
+      get("/:transaction_hash_param/fhe-operations", V2.TransactionController, :fhe_operations)
+
       get("/:transaction_hash_param/raw-trace", V2.TransactionController, :raw_trace)
       get("/:transaction_hash_param/state-changes", V2.TransactionController, :state_changes)
       get("/:transaction_hash_param/summary", V2.TransactionController, :summary)
+      get("/:transaction_hash_param/preview", V2.TransactionController, :preview)
 
       chain_scope :neon do
         get("/:transaction_hash_param/external-transactions", V2.TransactionController, :external_transactions)
@@ -240,13 +262,9 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
       get("/:address_hash_param/token-balances", V2.AddressController, :token_balances)
       get("/:address_hash_param/tokens", V2.AddressController, :tokens)
       get("/:address_hash_param/transactions", V2.AddressController, :transactions)
-      get("/:address_hash_param/transactions/csv", V2.CsvExportController, :transactions_csv)
       get("/:address_hash_param/token-transfers", V2.AddressController, :token_transfers)
-      get("/:address_hash_param/token-transfers/csv", V2.CsvExportController, :token_transfers_csv)
       get("/:address_hash_param/internal-transactions", V2.AddressController, :internal_transactions)
-      get("/:address_hash_param/internal-transactions/csv", V2.CsvExportController, :internal_transactions_csv)
       get("/:address_hash_param/logs", V2.AddressController, :logs)
-      get("/:address_hash_param/logs/csv", V2.CsvExportController, :logs_csv)
       get("/:address_hash_param/blocks-validated", V2.AddressController, :blocks_validated)
       get("/:address_hash_param/coin-balance-history", V2.AddressController, :coin_balance_history)
       get("/:address_hash_param/coin-balance-history-by-day", V2.AddressController, :coin_balance_history_by_day)
@@ -256,7 +274,6 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
 
       if @chain_identity == {:optimism, :celo} do
         get("/:address_hash_param/celo/election-rewards", V2.AddressController, :celo_election_rewards)
-        get("/:address_hash_param/celo/election-rewards/csv", V2.CsvExportController, :celo_election_rewards_csv)
       end
 
       if @chain_type == :ethereum do
@@ -272,11 +289,6 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
 
       if @chain_type == :optimism do
         get("/optimism-deposits", V2.OptimismController, :main_page_deposits)
-      end
-
-      if @chain_type == :polygon_zkevm do
-        get("/zkevm/batches/confirmed", V2.PolygonZkevmController, :batches_confirmed)
-        get("/zkevm/batches/latest-number", V2.PolygonZkevmController, :batch_latest_number)
       end
 
       if @chain_type == :zksync do
@@ -304,9 +316,6 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
 
     if @chain_type == :optimism do
       scope "/optimism" do
-        get("/txn-batches", V2.OptimismController, :transaction_batches)
-        get("/txn-batches/count", V2.OptimismController, :transaction_batches_count)
-        get("/txn-batches/:l2_block_range_start/:l2_block_range_end", V2.OptimismController, :transaction_batches)
         get("/batches", V2.OptimismController, :batches)
         get("/batches/count", V2.OptimismController, :batches_count)
         get("/batches/da/celestia/:height/:commitment", V2.OptimismController, :batch_by_celestia_blob)
@@ -358,18 +367,6 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
     scope "/withdrawals" do
       get("/", V2.WithdrawalController, :withdrawals_list)
       get("/counters", V2.WithdrawalController, :withdrawals_counters)
-    end
-
-    scope "/zkevm" do
-      if @chain_type == :polygon_zkevm do
-        get("/batches", V2.PolygonZkevmController, :batches)
-        get("/batches/count", V2.PolygonZkevmController, :batches_count)
-        get("/batches/:batch_number", V2.PolygonZkevmController, :batch)
-        get("/deposits", V2.PolygonZkevmController, :deposits)
-        get("/deposits/count", V2.PolygonZkevmController, :deposits_count)
-        get("/withdrawals", V2.PolygonZkevmController, :withdrawals)
-        get("/withdrawals/count", V2.PolygonZkevmController, :withdrawals_count)
-      end
     end
 
     scope "/proxy" do
@@ -454,21 +451,8 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
       if @chain_type == :zksync do
         get("/batches", V2.ZkSyncController, :batches)
         get("/batches/count", V2.ZkSyncController, :batches_count)
-        get("/batches/:batch_number", V2.ZkSyncController, :batch)
+        get("/batches/:batch_number_param", V2.ZkSyncController, :batch)
       end
-    end
-
-    scope "/mud" do
-      pipe_through(:mud)
-      get("/worlds", V2.MudController, :worlds)
-      get("/worlds/count", V2.MudController, :worlds_count)
-      get("/worlds/:world/tables", V2.MudController, :world_tables)
-      get("/worlds/:world/systems", V2.MudController, :world_systems)
-      get("/worlds/:world/systems/:system", V2.MudController, :world_system)
-      get("/worlds/:world/tables/count", V2.MudController, :world_tables_count)
-      get("/worlds/:world/tables/:table_id/records", V2.MudController, :world_table_records)
-      get("/worlds/:world/tables/:table_id/records/count", V2.MudController, :world_table_records_count)
-      get("/worlds/:world/tables/:table_id/records/:record_id", V2.MudController, :world_table_record)
     end
 
     scope "/arbitrum" do
@@ -480,21 +464,58 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
         get("/batches", V2.ArbitrumController, :batches)
         get("/batches/count", V2.ArbitrumController, :batches_count)
         get("/batches/:batch_number", V2.ArbitrumController, :batch)
-        get("/batches/da/anytrust/:data_hash", V2.ArbitrumController, :batch_by_data_availability_info)
-        get("/batches/da/eigenda/:data_hash", V2.ArbitrumController, :batch_by_data_availability_info)
+        get("/batches/da/anytrust/:data_hash", V2.ArbitrumController, :batch_by_anytrust_da_info)
+        get("/batches/da/eigenda/:data_hash", V2.ArbitrumController, :batch_by_eigenda_da_info)
 
         get(
           "/batches/da/celestia/:height/:transaction_commitment",
           V2.ArbitrumController,
-          :batch_by_data_availability_info
+          :batch_by_celestia_da_info
         )
       end
     end
 
     scope "/advanced-filters" do
       get("/", V2.AdvancedFilterController, :list)
-      get("/csv", V2.AdvancedFilterController, :list_csv)
       get("/methods", V2.AdvancedFilterController, :list_methods)
+    end
+  end
+
+  scope "/v2", as: :api_v2 do
+    pipe_through(:api_v2_csv)
+
+    get("/addresses/:address_hash_param/transactions/csv", V2.CsvExportController, :transactions_csv)
+    get("/addresses/:address_hash_param/token-transfers/csv", V2.CsvExportController, :token_transfers_csv)
+    get("/addresses/:address_hash_param/internal-transactions/csv", V2.CsvExportController, :internal_transactions_csv)
+    get("/addresses/:address_hash_param/logs/csv", V2.CsvExportController, :logs_csv)
+
+    if @chain_identity == {:optimism, :celo} do
+      get(
+        "/addresses/:address_hash_param/celo/election-rewards/csv",
+        V2.CsvExportController,
+        :celo_election_rewards_csv
+      )
+    end
+
+    get("/advanced-filters/csv", V2.AdvancedFilterController, :list_csv)
+  end
+
+  if @reading_enabled do
+    scope "/legacy" do
+      pipe_through(:api_v2_no_session)
+
+      scope "/block" do
+        get("/get-block-number-by-time", Legacy.BlockController, :get_block_number_by_time)
+      end
+
+      scope "/eth" do
+        post("/eth-call", Legacy.EthController, :eth_call)
+        post("/eth-get-balance", Legacy.EthController, :eth_get_balance)
+        post("/eth-get-storage-at", Legacy.EthController, :eth_get_storage_at)
+        post("/eth-send-raw-transaction", Legacy.EthController, :eth_send_raw_transaction)
+        post("/eth-block-number", Legacy.EthController, :eth_block_number)
+        post("/eth-get-logs", Legacy.EthController, :eth_get_logs)
+      end
     end
   end
 
@@ -518,7 +539,7 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
     alias BlockScoutWeb.API.V2.SearchController
 
     # leave the same endpoint in v1 in order to keep backward compatibility
-    get("/search", SearchController, :search)
+    get("/search", SearchController, :search_v1_compatibility)
 
     get("/gas-price-oracle", GasPriceOracleController, :gas_price_oracle)
 

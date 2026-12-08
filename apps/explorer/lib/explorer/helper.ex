@@ -1,15 +1,20 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Helper do
   @moduledoc """
   Auxiliary common functions.
   """
-  require Logger
-
-  alias ABI.TypeDecoder
-  alias Explorer.Chain
-  alias Explorer.Chain.{Address.Reputation, Address.ScamBadgeToAddress, Data, Hash, Wei}
 
   import Ecto.Query
   import Explorer.Chain.SmartContract, only: [burn_address_hash_string: 0]
+
+  alias ABI.TypeDecoder
+  alias EthereumJSONRPC.Utility.RangesHelper
+  alias Explorer.Chain
+  alias Explorer.Chain.{Address.Reputation, Address.ScamBadgeToAddress, Data, Hash, Wei}
+  alias Explorer.Chain.Cache.ScamAddresses
+  alias Redix.URI, as: RedixURI
+
+  require Logger
 
   @max_safe_integer round(:math.pow(2, 63)) - 1
 
@@ -206,7 +211,7 @@ defmodule Explorer.Helper do
   end
 
   defp safe_decode_json(data, error_as_tuple?) do
-    case Jason.decode(data) do
+    case Utils.JSON.decode(data) do
       {:ok, decoded} -> decoded
       {:error, reason} -> if error_as_tuple?, do: {:error, reason}, else: %{error: data}
     end
@@ -224,18 +229,6 @@ defmodule Explorer.Helper do
   end
 
   def validate_url(_), do: :error
-
-  @doc """
-    Validate url
-  """
-  @spec valid_url?(String.t()) :: boolean()
-  def valid_url?(string) when is_binary(string) do
-    uri = URI.parse(string)
-
-    !is_nil(uri.scheme) && !is_nil(uri.host)
-  end
-
-  def valid_url?(_), do: false
 
   @doc """
   Compare two values and returns either :lt, :eq or :gt.
@@ -266,7 +259,7 @@ defmodule Explorer.Helper do
   """
   @spec maybe_hide_scam_addresses_with_select(nil | Ecto.Query.t(), atom(), [
           Chain.paging_options() | Chain.api?() | Chain.show_scam_tokens?()
-        ]) :: Ecto.Query.t()
+        ]) :: Ecto.Query.t() | nil
   def maybe_hide_scam_addresses_with_select(nil, _address_hash_key, _options), do: nil
 
   def maybe_hide_scam_addresses_with_select(query, address_hash_key, options) do
@@ -294,13 +287,22 @@ defmodule Explorer.Helper do
 
   @doc """
   Conditionally hides scam addresses in the given query, does not select the reputation field.
+
+  Accepts two forms for the address hash locator:
+  - `atom()` — a field key on the query's root binding, e.g. `:to_address_hash`.
+  - `{binding, field}` tuple — a named binding already present in the query plus its hash
+    field, e.g. `{:to_address, :hash}`. Use this form when the addresses table is already
+    joined; it lets the query planner use the binding's join statistics for better index
+    selection.
   """
-  @spec maybe_hide_scam_addresses(nil | Ecto.Query.t(), atom(), [
-          Chain.paging_options() | Chain.api?() | Chain.show_scam_tokens?()
-        ]) :: Ecto.Query.t()
+  @spec maybe_hide_scam_addresses(
+          nil | Ecto.Query.t(),
+          atom() | {atom(), atom()},
+          [Chain.paging_options() | Chain.api?() | Chain.show_scam_tokens?()]
+        ) :: Ecto.Query.t() | nil
   def maybe_hide_scam_addresses(nil, _address_hash_key, _options), do: nil
 
-  def maybe_hide_scam_addresses(query, address_hash_key, options) do
+  def maybe_hide_scam_addresses(query, address_hash_key, options) when is_atom(address_hash_key) do
     cond do
       Application.get_env(:block_scout_web, :hide_scam_addresses) && !options[:show_scam_tokens?] ->
         query
@@ -315,12 +317,109 @@ defmodule Explorer.Helper do
     end
   end
 
+  def maybe_hide_scam_addresses(query, {named_binding, hash_field}, options) do
+    cond do
+      Application.get_env(:block_scout_web, :hide_scam_addresses) && !options[:show_scam_tokens?] ->
+        query
+        |> join(:left, [{^named_binding, address}], sabm in ScamBadgeToAddress,
+          as: :sabm,
+          on: sabm.address_hash == field(address, ^hash_field)
+        )
+        |> where([sabm: sabm], is_nil(sabm.address_hash))
+
+      Application.get_env(:block_scout_web, :hide_scam_addresses) && options[:show_scam_tokens?] ->
+        query
+
+      true ->
+        query
+    end
+  end
+
+  @doc """
+  Conditionally hides scam addresses in the given query for token transfers.
+  If query already has a named binding :token, it MUST be an inner join with the token table.
+
+  The filter takes the form `Explorer.Chain.Cache.ScamAddresses.token_transfers_filter/0`
+  chooses for the chain:
+
+  * `:anti_join` — an inner join with the token table and an anti-join with
+    scam_address_badge_mappings. PostgreSQL estimates the anti-join from distinct
+    counts alone and assumes that every token is a scam one once there are at
+    least as many scam addresses as distinct tokens. Anti-joining through the
+    token table rather than token_transfers.token_contract_address_hash (10k
+    distinct values against 50k scam addresses on the chain this was tuned on)
+    keeps the estimate sane while tokens outnumber scam addresses. The planner then
+    walks the (block_number DESC, log_index DESC) index and stops at the LIMIT
+    (~5ms instead of ~1500s).
+
+  * `:not_exists` — the same inner join with the token table and a NOT EXISTS
+    filter on the badges, for chains with fewer tokens than scam addresses,
+    where the anti-join is estimated at a single row and every transfer of
+    every token is read and sorted. `OFFSET 0` keeps PostgreSQL from turning the
+    subquery back into an anti-join, so it is planned with a fixed 0.5
+    selectivity and checked per row by primary key. That gives up hashing and
+    parallel plans, which is why it is not used where the anti-join is
+    estimated well.
+
+  Both forms join the token table, because a token transfer is not guaranteed
+  to have a token row and the form can change at runtime: without the join the
+  same request would return different rows depending on the planner's
+  statistics.
+  """
+  @spec maybe_hide_scam_addresses_for_token_transfers(nil | Ecto.Query.t(), [
+          Chain.paging_options() | Chain.api?() | Chain.show_scam_tokens?()
+        ]) :: Ecto.Query.t() | nil
+  def maybe_hide_scam_addresses_for_token_transfers(nil, _options), do: nil
+
+  def maybe_hide_scam_addresses_for_token_transfers(query, options) do
+    cond do
+      Application.get_env(:block_scout_web, :hide_scam_addresses) && !options[:show_scam_tokens?] ->
+        hide_scam_token_transfers(query, ScamAddresses.token_transfers_filter())
+
+      Application.get_env(:block_scout_web, :hide_scam_addresses) && options[:show_scam_tokens?] ->
+        query
+
+      true ->
+        query
+    end
+  end
+
+  defp hide_scam_token_transfers(query, :anti_join) do
+    query
+    |> maybe_join_token_table()
+    |> join(:left, [token: token], sabm in ScamBadgeToAddress,
+      as: :sabm,
+      on: sabm.address_hash == token.contract_address_hash
+    )
+    |> where([sabm: sabm], is_nil(sabm.address_hash))
+  end
+
+  defp hide_scam_token_transfers(query, :not_exists) do
+    query
+    |> maybe_join_token_table()
+    |> where(
+      [tt],
+      fragment(
+        "NOT EXISTS (SELECT 1 FROM scam_address_badge_mappings AS sabm WHERE sabm.address_hash = ? OFFSET 0)",
+        tt.token_contract_address_hash
+      )
+    )
+  end
+
+  defp maybe_join_token_table(query) do
+    if has_named_binding?(query, :token) do
+      query
+    else
+      join(query, :inner, [tt], token in assoc(tt, :token), as: :token)
+    end
+  end
+
   @doc """
   Conditionally hides scam addresses in the given query, does not select the reputation field.
   """
   @spec maybe_hide_scam_addresses_for_search(nil | Ecto.Query.t(), atom(), [
           Chain.paging_options() | Chain.api?() | Chain.show_scam_tokens?()
-        ]) :: Ecto.Query.t()
+        ]) :: Ecto.Query.t() | nil
   def maybe_hide_scam_addresses_for_search(nil, _address_hash_key, _options), do: nil
 
   def maybe_hide_scam_addresses_for_search(query, address_hash_key, options) do
@@ -693,4 +792,155 @@ defmodule Explorer.Helper do
   end
 
   def process_rpc_response(response, _node, _fallback), do: response
+
+  @doc """
+  Generates a key from chain_id and a given string for storing in Redis.
+
+  This function combines the chain_id (if available) with the provided string to
+  create a unique key for Redis storage.
+
+  ## Parameters
+  - `string`: The string to be combined with the chain_id
+
+  ## Returns
+  - `String.t()` representing the generated key
+  """
+  @spec redis_key(String.t()) :: String.t()
+  def redis_key(key) do
+    chain_id = Application.get_env(:block_scout_web, :chain_id)
+
+    if chain_id do
+      chain_id <> "_" <> key
+    else
+      key
+    end
+  end
+
+  @doc """
+  Returns a keyword list with a timeout option if a timeout is provided.
+
+  This helper is needed for Repo calls, since passing `timeout: nil` is not supported.
+  If `timeout` is `nil`, returns an empty keyword list. Otherwise, returns
+  a keyword list with the `:timeout` key set to the given value.
+
+  ## Parameters
+
+    - timeout: The timeout value to use, or `nil`.
+
+  ## Returns
+
+    - A keyword list with the `:timeout` key, or an empty keyword list.
+  """
+  @spec maybe_timeout(timeout() | nil) :: keyword()
+  def maybe_timeout(nil), do: []
+  def maybe_timeout(timeout), do: [timeout: timeout]
+
+  @doc """
+  Builds Redix connection options for either direct Redis URL or Redis Sentinel configuration.
+
+  This function supports two connection modes:
+  - **Direct connection**: When `sentinel_urls` is `nil` or empty, parses the
+    provided Redis URL into Redix start options.
+  - **Sentinel connection**: When `sentinel_urls` is provided, configures Redix
+    to connect through Redis Sentinel for high availability. In this mode, the
+    `sentinel_master_name` is required.
+
+  ## Parameters
+  - `url`: Redis connection URL (e.g., `redis://host:port/db`). Used only in
+    direct connection mode.
+  - `use_ssl?`: When `true`, adds SSL options with certificate verification
+    disabled.
+  - `sentinel_urls`: Comma-separated list of Sentinel node URLs. When provided,
+    enables Sentinel connection mode.
+  - `sentinel_master_name`: The name of the master group monitored by Sentinel.
+    Required when `sentinel_urls` is provided.
+
+  ## Returns
+  - A keyword list of Redix connection options.
+
+  ## Raises
+  - `RuntimeError` if `sentinel_urls` is provided but `sentinel_master_name` is
+    `nil` or empty.
+  """
+  @spec redix_opts(String.t() | nil, boolean(), String.t() | nil, String.t() | nil) :: keyword()
+  def redix_opts(url, use_ssl?, sentinel_urls, sentinel_master_name) do
+    ssl_opts = if use_ssl?, do: [ssl: true, socket_opts: [verify: :verify_none]], else: []
+
+    case sentinel_urls do
+      sentinel_urls when sentinel_urls in [nil, ""] ->
+        url |> RedixURI.to_start_options() |> Keyword.merge(ssl_opts)
+
+      sentinel_urls_str ->
+        sentinel_urls = String.split(sentinel_urls_str, ",")
+
+        if sentinel_master_name in [nil, ""] do
+          raise "sentinel_master_name is required when sentinel_urls is set"
+        end
+
+        [sentinel: [sentinels: sentinel_urls, group: sentinel_master_name]] |> Keyword.merge(ssl_opts)
+    end
+  end
+
+  @doc """
+  Builds an `Ecto.Query.dynamic/2` expression restricting the first query
+  binding's `block_number_field` to the traceable block ranges configured via
+  `TRACE_BLOCK_RANGES` (or `TRACE_FIRST_BLOCK`/`TRACE_LAST_BLOCK`).
+
+  Rows outside the traceable ranges cannot be fetched by trace-dependent
+  fetchers (internal transactions, catch-up coin balances), so excluding them
+  on the SQL side prevents them from occupying the fetchers' limited init
+  queries forever.
+
+  When no trace ranges are configured, the returned expression is always true.
+
+  ## Parameters
+  - `block_number_field`: The name of the block number field on the first
+    binding of the query, e.g. `:number` or `:block_number`.
+
+  ## Returns
+  - An `Ecto.Query.dynamic/2` expression to be used in a `where` clause.
+  """
+  @spec traceable_block_numbers_dynamic(atom()) :: Ecto.Query.dynamic_expr()
+  def traceable_block_numbers_dynamic(block_number_field) when is_atom(block_number_field) do
+    if RangesHelper.trace_ranges_present?() do
+      RangesHelper.get_trace_block_ranges()
+      |> Enum.reduce(dynamic([_], false), fn
+        _from.._to//_ = range, acc ->
+          lower = min(range.first, range.last)
+          upper = max(range.first, range.last)
+
+          dynamic(
+            [row],
+            ^acc or
+              (field(row, ^block_number_field) >= ^lower and field(row, ^block_number_field) <= ^upper)
+          )
+
+        num_to_latest, acc ->
+          dynamic([row], ^acc or field(row, ^block_number_field) >= ^num_to_latest)
+      end)
+    else
+      dynamic([_], true)
+    end
+  end
+
+  @doc """
+  Reads a chain-type-specific field from a struct.
+
+  Fields that exist only for particular `CHAIN_TYPE` values are absent from the
+  struct when the application is compiled for another chain type. Reading them
+  through this function keeps such call sites compiling without type warnings
+  and returns `default` when the field is missing.
+
+  ## Parameters
+  - `struct`: The struct (or map) to read the field from.
+  - `field`: The name of the chain-type-specific field.
+  - `default`: The value to return when the field is absent. Defaults to `nil`.
+
+  ## Returns
+  - The field value if present, otherwise `default`.
+  """
+  @spec chain_type_field(struct() | map(), atom(), any()) :: any()
+  def chain_type_field(struct, field, default \\ nil) when is_map(struct) and is_atom(field) do
+    Map.get(struct, field, default)
+  end
 end

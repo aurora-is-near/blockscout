@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.ReindexInternalTransactionsWithIncompatibleStatusTest do
   use Explorer.DataCase, async: false
 
@@ -15,47 +16,50 @@ defmodule Explorer.Migrator.ReindexInternalTransactionsWithIncompatibleStatusTes
 
     test "Adds new pbo for incorrect internal transactions" do
       incorrect_block_numbers =
-        Enum.map(1..5, fn i ->
+        Enum.map(1..5, fn _i ->
           block = insert(:block)
           transaction = :transaction |> insert() |> with_block(block, status: :error)
 
           insert(:internal_transaction,
             index: 10,
             transaction: transaction,
+            transaction_index: transaction.index,
             block: block,
             block_number: block.number,
-            block_index: i,
             error: nil
           )
 
           block.number
         end)
 
-      Enum.each(1..5, fn i ->
+      transaction_error = insert(:transaction_error, message: "error")
+
+      Enum.each(1..5, fn _i ->
         block = insert(:block)
         transaction = :transaction |> insert() |> with_block(block, status: :error)
 
         insert(:internal_transaction,
           index: 10,
           transaction: transaction,
+          transaction_index: transaction.index,
           block: block,
           block_number: block.number,
-          block_index: i,
           error: "error",
+          error_id: transaction_error.id,
           output: nil
         )
       end)
 
-      Enum.each(1..5, fn i ->
+      Enum.each(1..5, fn _i ->
         block = insert(:block)
         transaction = :transaction |> insert() |> with_block(block, status: :ok)
 
         insert(:internal_transaction,
           index: 10,
           transaction: transaction,
+          transaction_index: transaction.index,
           block: block,
           block_number: block.number,
-          block_index: i,
           error: nil
         )
       end)

@@ -1,9 +1,8 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Import.Runner.ZkSync.BatchBlocks do
   @moduledoc """
   Bulk imports `t:Explorer.Chain.ZkSync.BatchBlock.t/0`.
   """
-
-  require Ecto.Query
 
   alias Ecto.{Changeset, Multi, Repo}
   alias Explorer.Chain.Import

@@ -1,9 +1,11 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.ReleaseTasks do
   @moduledoc """
   Release tasks used to migrate or generate seeds.
   """
 
   alias Ecto.Migrator
+  alias Explorer.Utility.VersionUpgrade
 
   @start_apps [
     :crypto,
@@ -77,11 +79,16 @@ defmodule Explorer.ReleaseTasks do
   end
 
   defp run_migrations do
+    # must precede the migrations of all repos: a rejected upgrade has to leave
+    # the database untouched, so that the previous version can be run again
+    IO.puts("Validating version upgrade..")
+    VersionUpgrade.validate_before_migrations()
+
     Enum.each(repos(), &run_migrations_for/1)
   end
 
   defp run_migrations_for(repo) do
-    app = Keyword.get(repo.config, :otp_app)
+    app = Keyword.get(repo.config(), :otp_app)
     IO.puts("Running migrations for #{app}")
     migrations_path = priv_path_for(repo, "migrations")
     Migrator.run(repo, migrations_path, :up, all: true)
@@ -103,7 +110,7 @@ defmodule Explorer.ReleaseTasks do
   end
 
   defp priv_path_for(repo, filename) do
-    app = Keyword.get(repo.config, :otp_app)
+    app = Keyword.get(repo.config(), :otp_app)
 
     repo_underscore =
       repo

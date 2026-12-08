@@ -1,6 +1,19 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 # This file is responsible for configuring your application
 # and its dependencies with the aid of the Config module.
 import Config
+
+config :explorer, Oban,
+  engine: Oban.Engines.Basic,
+  notifier: Oban.Notifiers.Postgres,
+  repo: Explorer.Repo,
+  plugins: [
+    {Oban.Plugins.Pruner, max_age: 60 * 60 * 24 * 7},
+    {Oban.Plugins.Cron,
+     crontab: [
+       {"@daily", Explorer.Chain.CsvExport.RequestsSanitizer}
+     ]}
+  ]
 
 # By default, the umbrella project as well as each child
 # application will require this configuration file, ensuring
@@ -11,7 +24,17 @@ for config <- "../apps/*/config/config.exs" |> Path.expand(__DIR__) |> Path.wild
   import_config config
 end
 
-config :phoenix, :json_library, Jason
+config :mime, :types, %{
+  "application/csv" => ["csv"],
+  "text/csv" => ["csv"]
+}
+
+config :mime, :extensions, %{
+  "csv" => "application/csv"
+}
+
+config :phoenix, :json_library, Utils.JSON
+config :postgrex, :json_library, Utils.JSON
 
 config :logger, :default_formatter, format: "$dateT$time $metadata[$level] $message\n"
 

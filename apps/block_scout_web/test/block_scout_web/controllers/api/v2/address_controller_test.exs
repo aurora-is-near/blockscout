@@ -1,12 +1,16 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.AddressControllerTest do
   use BlockScoutWeb.ConnCase
   use EthereumJSONRPC.Case, async: false
   use BlockScoutWeb.ChannelCase
-  use Utils.CompileTimeEnvHelper, chain_identity: [:explorer, :chain_identity]
+
+  use Utils.CompileTimeEnvHelper,
+    chain_type: [:explorer, :chain_type],
+    chain_identity: [:explorer, :chain_identity]
 
   alias ABI.{TypeDecoder, TypeEncoder}
   alias Explorer.{Chain, Repo, TestHelper}
-  alias Explorer.Chain.Address.Counters
+  alias Explorer.Chain.Cache.Counters.AddressCountersConsolidator
 
   alias Explorer.Chain.{
     Address,
@@ -14,6 +18,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
     Block,
     InternalTransaction,
     Log,
+    PendingOperationsHelper,
     Token,
     Token.Instance,
     TokenTransfer,
@@ -28,6 +33,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
   alias Indexer.Fetcher.OnDemand.ContractCode, as: ContractCodeOnDemand
   alias Plug.Conn
 
+  import Ecto.Query, only: [from: 2]
   import Explorer.Chain, only: [hash_to_lower_case_string: 1]
   import Mox
 
@@ -88,6 +94,38 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       request = get(conn, "/api/v2/addresses/#{Address.checksum(address.hash)}")
       json_response = json_response(request, 200)
       check_response(correct_response, json_response)
+    end
+
+    test "restricted address is accessible with the correct key", %{conn: conn} do
+      address = insert(:address)
+      address_hash_string = Address.checksum(address.hash)
+
+      old_blacklist = Application.get_env(:explorer, :addresses_blacklist)
+      old_key = Application.get_env(:explorer, :addresses_blacklist_key)
+      Application.put_env(:explorer, :addresses_blacklist, address_hash_string)
+      Application.put_env(:explorer, :addresses_blacklist_key, "secret")
+
+      on_exit(fn ->
+        Application.put_env(:explorer, :addresses_blacklist, old_blacklist)
+        Application.put_env(:explorer, :addresses_blacklist_key, old_key)
+      end)
+
+      stub(EthereumJSONRPC.Mox, :json_rpc, fn _, _ -> {:ok, []} end)
+
+      assert %{"message" => "Restricted access"} =
+               conn
+               |> get("/api/v2/addresses/#{address_hash_string}")
+               |> json_response(403)
+
+      assert %{"message" => "Restricted access"} =
+               conn
+               |> get("/api/v2/addresses/#{address_hash_string}", %{"key" => "wrong"})
+               |> json_response(403)
+
+      assert %{"hash" => ^address_hash_string} =
+               conn
+               |> get("/api/v2/addresses/#{address_hash_string}", %{"key" => "secret"})
+               |> json_response(200)
     end
 
     test "get 422 on invalid address", %{conn: conn} do
@@ -230,7 +268,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
         insert(:smart_contract,
           name: "Implementation",
           external_libraries: [],
-          constructor_arguments: "",
+          constructor_arguments: nil,
           abi: [
             %{
               "type" => "constructor",
@@ -326,6 +364,33 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
              } = json_response
     end
 
+    test "get minimal_proxy contract shows is_verified false", %{conn: conn} do
+      implementation_contract = insert(:smart_contract, contract_code_md5: "abc")
+
+      proxy_address = insert(:contract_address)
+
+      insert(:transaction,
+        created_contract_address_hash: proxy_address.hash,
+        input: "0x00"
+      )
+      |> with_block(status: :ok)
+
+      insert(:proxy_implementation,
+        proxy_address_hash: proxy_address.hash,
+        proxy_type: "minimal_proxy",
+        address_hashes: [implementation_contract.address_hash],
+        names: [implementation_contract.name]
+      )
+
+      request = get(conn, "/api/v2/addresses/#{Address.checksum(proxy_address.hash)}")
+
+      json_response = json_response(request, 200)
+
+      # minimal_proxy is detected by a partial bytecode match, so it is not treated as verified
+      assert json_response["is_verified"] == false
+      assert json_response["proxy_type"] == "minimal_proxy"
+    end
+
     test "get EIP-1967 proxy contract info", %{conn: conn} do
       smart_contract = insert(:smart_contract)
 
@@ -381,7 +446,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
     end
 
     test "get Resolved Delegate Proxy contract info", %{conn: conn} do
-      proxy_address = insert(:address, contract_code: @resolved_delegate_proxy)
+      proxy_address = insert(:address, contract_code: @resolved_delegate_proxy, verified: true)
       proxy_smart_contract = insert(:smart_contract, address_hash: proxy_address.hash)
 
       transaction =
@@ -580,9 +645,8 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       insert(:block, miner: address)
 
-      Counters.transactions_count(address)
-      Counters.token_transfers_count(address)
-      Counters.gas_usage_count(address)
+      safe_block = Repo.aggregate(Block, :max, :number)
+      AddressCountersConsolidator.consolidate_addresses([address.hash], safe_block)
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/counters")
       json_response = json_response(request, 200)
@@ -974,7 +1038,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       transactions =
         (transactions_from ++ transactions_to)
-        |> Enum.sort(&(Decimal.compare(Wei.to(&1.value, :wei), Wei.to(&2.value, :wei)) in [:eq, :lt]))
+        |> sort_transactions_by_value(:asc)
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/transactions", %{"sort" => "value", "order" => "asc"})
       assert response = json_response(request, 200)
@@ -1008,7 +1072,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       transactions =
         (transactions_from ++ transactions_to)
-        |> Enum.sort(&(Decimal.compare(Wei.to(&1.value, :wei), Wei.to(&2.value, :wei)) in [:eq, :gt]))
+        |> sort_transactions_by_value(:desc)
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/transactions", %{"sort" => "value", "order" => "desc"})
       assert response = json_response(request, 200)
@@ -1144,7 +1208,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
         Conn.resp(
           conn,
           200,
-          Jason.encode!(%{
+          Utils.JSON.encode!(%{
             "names" => %{
               to_string(to_address) => "test.eth"
             }
@@ -1156,7 +1220,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
         Conn.resp(
           conn,
           200,
-          Jason.encode!(%{
+          Utils.JSON.encode!(%{
             "addresses" => %{
               to_string(to_address) => %{
                 "tags" => [
@@ -1822,8 +1886,8 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       check_paginated_response(response, response_2nd_page, erc_1155_tt)
       # -- ------ --
 
-      # two filters simultaneously
-      filter = %{"type" => "ERC-1155,ERC-20"}
+      # two filters simultaneously (includes ERC-7984 but no ERC-7984 transfers created in this test)
+      filter = %{"type" => "ERC-1155,ERC-20,ERC-7984"}
       request = get(conn, "/api/v2/addresses/#{address.hash}/token-transfers", filter)
       assert response = json_response(request, 200)
 
@@ -1963,7 +2027,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       token_transfers =
         for i <- tt do
-          %TokenTransfer{i | token_ids: [id], amount: Decimal.new(1275)}
+          %{i | token_ids: [id], amount: Decimal.new(1275)}
         end
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/token-transfers")
@@ -2026,7 +2090,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       token_transfers =
         for i <- 0..50 do
-          %TokenTransfer{tt | token_ids: [i], amount: i}
+          %{tt | token_ids: [i], amount: i}
         end
 
       filter = %{"type" => "ERC-1155", "filter" => "to"}
@@ -2070,7 +2134,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       token_transfers_1 =
         for i <- 0..24 do
-          %TokenTransfer{tt_1 | token_ids: [i], amount: i}
+          %{tt_1 | token_ids: [i], amount: i}
         end
 
       transaction_2 = insert(:transaction, input: "0xabcd010203040506") |> with_block()
@@ -2089,7 +2153,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       token_transfers_2 =
         for i <- 25..49 do
-          %TokenTransfer{tt_2 | token_ids: [i], amount: i}
+          %{tt_2 | token_ids: [i], amount: i}
         end
 
       tt_3 =
@@ -2135,7 +2199,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       token_transfers_1 =
         for i <- 0..24 do
-          %TokenTransfer{tt_1 | token_ids: [i], amount: i}
+          %{tt_1 | token_ids: [i], amount: i}
         end
 
       transaction_2 = insert(:transaction, input: "0xabcd010203040506") |> with_block()
@@ -2154,7 +2218,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       token_transfers_2 =
         for i <- 25..50 do
-          %TokenTransfer{tt_2 | token_ids: [i], amount: i}
+          %{tt_2 | token_ids: [i], amount: i}
         end
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/token-transfers")
@@ -2231,10 +2295,9 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           index: 1,
           block_number: transaction.block_number,
           transaction_index: transaction.index,
-          block_hash: transaction.block_hash,
-          block_index: 1,
           from_address: address
         )
+        |> InternalTransaction.preload_addresses()
 
       internal_transaction_to =
         insert(:internal_transaction,
@@ -2242,10 +2305,9 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           index: 2,
           block_number: transaction.block_number,
           transaction_index: transaction.index,
-          block_hash: transaction.block_hash,
-          block_index: 2,
           to_address: address
         )
+        |> InternalTransaction.preload_addresses()
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
 
@@ -2272,6 +2334,191 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       compare_item(internal_transaction_to, Enum.at(response["items"], 0))
     end
 
+    test "returns pending status when scope includes pending operations", %{conn: conn} do
+      address = insert(:address)
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+      assert response = json_response(request, 200)
+      assert response["items"] == []
+      assert response["next_page_params"] == nil
+      assert response["meta"]["status"] == 1
+      assert is_nil(response["meta"]["message"])
+
+      block = insert(:block)
+      insert(:pending_block_operation, block_hash: block.hash, block_number: block.number)
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+
+      assert response = json_response(request, 200)
+      assert response["items"] == []
+      assert response["next_page_params"] == nil
+      assert response["meta"]["status"] == 2
+
+      assert response["meta"]["message"] ==
+               "Some internal transactions within this block range have not yet been processed"
+    end
+
+    test "returns pending status for pending transaction operation", %{conn: conn} do
+      address = insert(:address)
+
+      transaction =
+        :transaction
+        |> insert()
+        |> with_block()
+
+      insert(:internal_transaction,
+        transaction: transaction,
+        index: 1,
+        block_number: transaction.block_number,
+        transaction_index: transaction.index,
+        from_address: insert(:address)
+      )
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+
+      assert response = json_response(request, 200)
+      assert response["items"] == []
+      assert response["next_page_params"] == nil
+      assert response["meta"]["status"] == 1
+      assert is_nil(response["meta"]["message"])
+
+      insert(:pending_transaction_operation, transaction_hash: transaction.hash)
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+
+      assert response = json_response(request, 200)
+      assert response["meta"]["status"] == 2
+
+      assert response["meta"]["message"] ==
+               "Some internal transactions within this block range have not yet been processed"
+    end
+
+    test "tolerates pending blocks within the chain head tolerance on the first page", %{conn: conn} do
+      address = insert(:address)
+
+      block = insert(:block)
+      insert_address_internal_transaction(address, block)
+
+      # the pending block lies between the two returned internal transactions, inside the
+      # tolerance window, so it is ignored
+      pending_block = insert(:block, number: block.number + 1)
+      insert(:pending_block_operation, block_hash: pending_block.hash, block_number: pending_block.number)
+      insert_address_internal_transaction(address, insert(:block, number: block.number + 2))
+      insert(:block, number: block.number + pending_head_tolerance())
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+
+      assert response = json_response(request, 200)
+      assert Enum.count(response["items"]) == 2
+      assert response["meta"]["status"] == 1
+      assert is_nil(response["meta"]["message"])
+    end
+
+    test "returns pending status for a pending block exactly tolerance blocks behind the chain head", %{conn: conn} do
+      address = insert(:address)
+
+      block = insert(:block)
+      insert_address_internal_transaction(address, block)
+
+      # the pending block is above the newest returned internal transaction, but it is not
+      # inside the tolerance window, so the open-ended first page still covers it
+      pending_block = insert(:block, number: block.number + 1)
+      insert(:pending_block_operation, block_hash: pending_block.hash, block_number: pending_block.number)
+      insert(:block, number: pending_block.number + pending_head_tolerance())
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+
+      assert response = json_response(request, 200)
+      assert Enum.count(response["items"]) == 1
+      assert response["meta"]["status"] == 2
+
+      assert response["meta"]["message"] ==
+               "Some internal transactions within this block range have not yet been processed"
+
+      # a following page is bounded by its paging parameters, so only its own block range is checked
+      request =
+        get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions", %{
+          "block_number" => "#{pending_block.number}",
+          "transaction_index" => "0",
+          "index" => "0"
+        })
+
+      assert response = json_response(request, 200)
+      assert Enum.count(response["items"]) == 1
+      assert response["meta"]["status"] == 1
+      assert is_nil(response["meta"]["message"])
+    end
+
+    test "checks only the block range of the first page when tolerance is disabled", %{conn: conn} do
+      configuration = Application.get_env(:explorer, PendingOperationsHelper)
+
+      Application.put_env(
+        :explorer,
+        PendingOperationsHelper,
+        Keyword.put(configuration, :internal_transactions_pending_head_tolerance, 0)
+      )
+
+      on_exit(fn -> Application.put_env(:explorer, PendingOperationsHelper, configuration) end)
+
+      address = insert(:address)
+
+      block = insert(:block)
+      insert_address_internal_transaction(address, block)
+
+      # a pending block above the page is outside the checked range
+      pending_block = insert(:block, number: block.number + 1)
+      insert(:pending_block_operation, block_hash: pending_block.hash, block_number: pending_block.number)
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+
+      assert response = json_response(request, 200)
+      assert Enum.count(response["items"]) == 1
+      assert response["meta"]["status"] == 1
+      assert is_nil(response["meta"]["message"])
+
+      # a pending block inside the page is reported even right at the chain head. The pending
+      # block lies between two returned internal transactions rather than holding one, since
+      # with block-level pending operations the internal transactions of a pending block are
+      # not returned at all
+      insert_address_internal_transaction(address, insert(:block, number: pending_block.number + 1))
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+
+      assert response = json_response(request, 200)
+      assert Enum.count(response["items"]) == 2
+      assert response["meta"]["status"] == 2
+
+      assert response["meta"]["message"] ==
+               "Some internal transactions within this block range have not yet been processed"
+    end
+
+    test "returns gas_limit as 0 for selfdestruct without gas", %{conn: conn} do
+      address = insert(:address)
+
+      transaction =
+        :transaction
+        |> insert(from_address: address)
+        |> with_block()
+
+      internal_transaction =
+        insert(:internal_transaction_selfdestruct,
+          transaction: transaction,
+          index: 1,
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
+          from_address: address,
+          to_address: insert(:address),
+          gas: nil,
+          gas_used: nil
+        )
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+
+      assert %{"items" => [item], "next_page_params" => nil} = json_response(request, 200)
+      assert "0" == to_string(item["gas_limit"])
+      assert item["index"] == internal_transaction.index
+    end
+
     test "internal transactions can paginate", %{conn: conn} do
       address = insert(:address)
 
@@ -2287,11 +2534,10 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
             index: i,
             block_number: transaction.block_number,
             transaction_index: transaction.index,
-            block_hash: transaction.block_hash,
-            block_index: i,
             from_address: address
           )
         end
+        |> InternalTransaction.preload_addresses()
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
       assert response = json_response(request, 200)
@@ -2310,11 +2556,10 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
             index: i,
             block_number: transaction.block_number,
             transaction_index: transaction.index,
-            block_hash: transaction.block_hash,
-            block_index: i,
             to_address: address
           )
         end
+        |> InternalTransaction.preload_addresses()
 
       filter = %{"filter" => "to"}
       request = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions", filter)
@@ -2345,6 +2590,46 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       assert response_2nd_page = json_response(request_2nd_page, 200)
 
       check_paginated_response(response, response_2nd_page, internal_transactions_from)
+    end
+
+    test "include_zero_value=false excludes zero-value call internal transactions", %{conn: conn} do
+      address = insert(:address)
+
+      transaction =
+        :transaction
+        |> insert()
+        |> with_block()
+
+      insert(:internal_transaction,
+        transaction: transaction,
+        index: 1,
+        block_number: transaction.block_number,
+        transaction_index: transaction.index,
+        to_address: address,
+        type: :call,
+        value: Decimal.new(0)
+      )
+
+      insert(:internal_transaction,
+        transaction: transaction,
+        index: 2,
+        block_number: transaction.block_number,
+        transaction_index: transaction.index,
+        to_address: address,
+        type: :call,
+        value: Decimal.new(1)
+      )
+
+      request =
+        get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions", %{"include_zero_value" => "false"})
+
+      assert response = json_response(request, 200)
+      assert Enum.count(response["items"]) == 1
+      assert List.first(response["items"])["index"] == 2
+
+      request_default = get(conn, "/api/v2/addresses/#{address.hash}/internal-transactions")
+      assert response_default = json_response(request_default, 200)
+      assert Enum.count(response_default["items"]) == 2
     end
   end
 
@@ -2580,35 +2865,37 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       compare_item(acb, acb_json)
     end
 
-    test "get coin balance with internal transaction", %{conn: conn} do
-      transaction =
-        :transaction
-        |> insert()
-        |> with_block()
+    if @chain_type != :arc do
+      test "get coin balance with internal transaction", %{conn: conn} do
+        transaction =
+          :transaction
+          |> insert()
+          |> with_block()
 
-      address = insert(:address)
+        address = insert(:address)
 
-      insert(:internal_transaction,
-        type: "call",
-        call_type: "call",
-        transaction: transaction,
-        block: transaction.block,
-        to_address: address,
-        value: 123,
-        block_number: transaction.block_number,
-        index: 1,
-        block_index: 1
-      )
+        insert(:internal_transaction,
+          type: "call",
+          call_type: "call",
+          transaction: transaction,
+          transaction_index: transaction.index,
+          block: transaction.block,
+          to_address: address,
+          value: 123,
+          block_number: transaction.block_number,
+          index: 1
+        )
 
-      insert(:address_coin_balance)
-      acb = insert(:address_coin_balance, address: address, block_number: transaction.block_number)
+        insert(:address_coin_balance)
+        acb = insert(:address_coin_balance, address: address, block_number: transaction.block_number)
 
-      request = get(conn, "/api/v2/addresses/#{address.hash}/coin-balance-history")
+        request = get(conn, "/api/v2/addresses/#{address.hash}/coin-balance-history")
 
-      assert %{"items" => [acb_json], "next_page_params" => nil} = json_response(request, 200)
-      assert acb_json["transaction_hash"] == to_string(transaction.hash)
+        assert %{"items" => [acb_json], "next_page_params" => nil} = json_response(request, 200)
+        assert acb_json["transaction_hash"] == to_string(transaction.hash)
 
-      compare_item(acb, acb_json)
+        compare_item(acb, acb_json)
+      end
     end
 
     test "coin balance history can paginate", %{conn: conn} do
@@ -2721,6 +3008,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       log =
         insert(:log,
           transaction: transaction,
+          transaction_index: transaction.index,
           index: 1,
           block: transaction.block,
           block_number: transaction.block_number,
@@ -2749,6 +3037,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
           insert(:log,
             transaction: transaction,
+            transaction_index: transaction.index,
             index: x,
             block: transaction.block,
             block_number: transaction.block_number,
@@ -2776,6 +3065,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       log =
         insert(:log,
           transaction: transaction,
+          transaction_index: transaction.index,
           index: 1,
           block: transaction.block,
           block_number: transaction.block_number,
@@ -2808,7 +3098,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
         Conn.resp(
           conn,
           200,
-          Jason.encode!(%{
+          Utils.JSON.encode!(%{
             "names" => %{
               to_string(address) => "test.eth"
             }
@@ -2820,7 +3110,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
         Conn.resp(
           conn,
           200,
-          Jason.encode!(%{
+          Utils.JSON.encode!(%{
             "addresses" => %{
               to_string(address) => %{
                 "tags" => [
@@ -2868,6 +3158,106 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       Bypass.down(bypass)
     end
 
+    # https://github.com/blockscout/blockscout/issues/13763
+    test "BENS multiprotocol: batch resolve uses protocol-based URL without chain_id", %{conn: conn} do
+      address = insert(:address, hash: "0x036cec1a199234fC02f72d29e596a09440825f1C")
+
+      transaction =
+        :transaction
+        |> insert()
+        |> with_block()
+
+      log =
+        insert(:log,
+          transaction: transaction,
+          transaction_index: transaction.index,
+          index: 1,
+          block: transaction.block,
+          block_number: transaction.block_number,
+          address: address
+        )
+
+      bypass = Bypass.open()
+
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      old_chain_id = Application.get_env(:block_scout_web, :chain_id)
+      chain_id = 1
+      Application.put_env(:block_scout_web, :chain_id, chain_id)
+
+      old_env_bens = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.BENS)
+
+      Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS,
+        service_url: "http://localhost:#{bypass.port}",
+        enabled: true,
+        protocols: ["ens"]
+      )
+
+      old_env_metadata = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.Metadata)
+
+      Application.put_env(:explorer, Explorer.MicroserviceInterfaces.Metadata,
+        service_url: "http://localhost:#{bypass.port}",
+        enabled: true
+      )
+
+      on_exit(fn ->
+        Application.put_env(:block_scout_web, :chain_id, old_chain_id)
+        Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS, old_env_bens)
+        Application.put_env(:explorer, Explorer.MicroserviceInterfaces.Metadata, old_env_metadata)
+        Application.put_env(:tesla, :adapter, Explorer.Mock.TeslaAdapter)
+        Bypass.down(bypass)
+      end)
+
+      Bypass.expect_once(bypass, "POST", "api/v1/addresses:batch_resolve", fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        decoded = Utils.JSON.decode!(body)
+        assert decoded["protocols"] == "ens"
+
+        Conn.resp(
+          conn,
+          200,
+          Utils.JSON.encode!(%{
+            "names" => %{
+              to_string(address) => "test.eth"
+            }
+          })
+        )
+      end)
+
+      Bypass.expect_once(bypass, "GET", "api/v1/metadata", fn conn ->
+        Conn.resp(
+          conn,
+          200,
+          Utils.JSON.encode!(%{
+            "addresses" => %{
+              to_string(address) => %{
+                "tags" => [
+                  %{
+                    "name" => "Proposer Fee Recipient",
+                    "ordinal" => 0,
+                    "slug" => "proposer-fee-recipient",
+                    "tagType" => "generic",
+                    "meta" => "{\"styles\":\"danger_high\"}"
+                  }
+                ]
+              }
+            }
+          })
+        )
+      end)
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/logs")
+
+      assert response = json_response(request, 200)
+      assert Enum.count(response["items"]) == 1
+      assert response["next_page_params"] == nil
+
+      compare_item(log, Enum.at(response["items"], 0))
+
+      log = Enum.at(response["items"], 0)
+      assert log["address"]["ens_domain_name"] == "test.eth"
+    end
+
     test "logs can be filtered by topic", %{conn: conn} do
       address = insert(:address)
 
@@ -2879,6 +3269,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
         insert(:log,
           transaction: transaction,
+          transaction_index: transaction.index,
           index: x,
           block: transaction.block,
           block_number: transaction.block_number,
@@ -2894,6 +3285,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       log =
         insert(:log,
           transaction: transaction,
+          transaction_index: transaction.index,
           block: transaction.block,
           block_number: transaction.block_number,
           address: address,
@@ -2943,7 +3335,10 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       log =
         insert(:log,
+          block: transaction.block,
+          block_number: transaction.block_number,
           transaction: transaction,
+          transaction_index: transaction.index,
           first_topic: TestHelper.topic(topic1),
           second_topic: TestHelper.topic(topic2),
           third_topic: nil,
@@ -2968,7 +3363,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       compare_item(log, log_from_api)
       assert not is_nil(log_from_api["decoded"])
 
-      assert log_from_api["decoded"] == %{
+      assert Map.drop(log_from_api["decoded"], ["abi"]) == %{
                "method_call" =>
                  "OptionSettled(uint256 indexed accountId, address option, uint256 subId, int256 amount, int256 value)",
                "method_id" => "d20a68b2",
@@ -3005,6 +3400,9 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
                  }
                ]
              }
+
+      assert log_from_api["decoded"]["abi"]["name"] == "OptionSettled"
+      assert log_from_api["decoded"]["abi"]["type"] == "event"
     end
 
     test "test corner case, when preload functions face absent smart contract", %{conn: conn} do
@@ -3023,7 +3421,10 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       log =
         insert(:log,
+          block: transaction.block,
+          block_number: transaction.block_number,
           transaction: transaction,
+          transaction_index: transaction.index,
           first_topic: TestHelper.topic(topic1),
           second_topic: TestHelper.topic(topic2),
           third_topic: nil,
@@ -3074,7 +3475,10 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       transaction = :transaction |> insert() |> with_block()
 
       insert(:log,
+        block: transaction.block,
+        block_number: transaction.block_number,
         transaction: transaction,
+        transaction_index: transaction.index,
         first_topic: nil,
         second_topic: nil,
         third_topic: nil,
@@ -3084,7 +3488,10 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       )
 
       insert(:log,
+        block: transaction.block,
+        block_number: transaction.block_number,
         transaction: transaction,
+        transaction_index: transaction.index,
         first_topic: TestHelper.topic("0x0000000000000000000000000000000000000000000000000000000000005d19"),
         second_topic: nil,
         third_topic: nil,
@@ -3097,10 +3504,10 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       Bypass.expect_once(bypass, "POST", "/api/v1/abi/events%3Abatch-get", fn conn ->
         # cspell:enable
         {:ok, body, conn} = Plug.Conn.read_body(conn)
-        body = Jason.decode!(body)
+        body = Utils.JSON.decode!(body)
         assert Enum.count(body["requests"]) == 1
 
-        Conn.resp(conn, 200, Jason.encode!([]))
+        Conn.resp(conn, 200, Utils.JSON.encode!([]))
       end)
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/logs")
@@ -3109,6 +3516,49 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       assert Enum.count(response["items"]) == 2
 
       Bypass.down(bypass)
+    end
+
+    test "includes called method ABI and arguments", %{conn: conn} do
+      event_abi = %{
+        "name" => "Set",
+        "type" => "event",
+        "inputs" => [%{"name" => "x", "type" => "uint256", "indexed" => false, "internalType" => "uint256"}],
+        "anonymous" => false
+      }
+
+      contract_address = insert(:contract_address)
+      insert(:smart_contract, address_hash: contract_address.hash, abi: [event_abi])
+
+      topic1_bytes = ExKeccak.hash_256("Set(uint256)")
+      topic1 = "0x" <> Base.encode16(topic1_bytes, case: :lower)
+
+      log_data = "0x0000000000000000000000000000000000000000000000000000000000000032"
+
+      transaction = :transaction |> insert() |> with_block()
+
+      insert(:log,
+        transaction: transaction,
+        transaction_index: transaction.index,
+        block: transaction.block,
+        block_number: transaction.block_number,
+        address: contract_address,
+        first_topic: TestHelper.topic(topic1),
+        data: log_data
+      )
+
+      request = get(conn, "/api/v2/addresses/#{contract_address.hash}/logs")
+
+      assert response = json_response(request, 200)
+      assert [log_from_api] = response["items"]
+
+      assert log_from_api["decoded"]["abi"]["name"] == "Set"
+      assert log_from_api["decoded"]["abi"]["type"] == "event"
+
+      assert log_from_api["decoded"]["abi"]["inputs"] == [
+               %{"indexed" => false, "internalType" => "uint256", "name" => "x", "type" => "uint256"}
+             ]
+
+      refute Map.has_key?(log_from_api, "called_method")
     end
   end
 
@@ -3326,13 +3776,16 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       old_env = Application.get_env(:indexer, Indexer.Fetcher.OnDemand.TokenBalance)
       configuration = Application.get_env(:indexer, Indexer.Fetcher.OnDemand.TokenBalance.Supervisor)
       Application.put_env(:indexer, Indexer.Fetcher.OnDemand.TokenBalance.Supervisor, disabled?: false)
-      Indexer.Fetcher.OnDemand.TokenBalance.Supervisor.Case.start_supervised!()
 
       Application.put_env(
         :indexer,
         Indexer.Fetcher.OnDemand.TokenBalance,
-        Keyword.put(old_env, :fallback_threshold_in_blocks, 0)
+        old_env
+        |> Keyword.put(:fallback_threshold_in_blocks, 0)
+        |> Keyword.put(:address_queue_flush_interval, 50)
       )
+
+      Indexer.Fetcher.OnDemand.TokenBalance.Supervisor.Case.start_supervised!(max_batch_size: 100)
 
       on_exit(fn ->
         Application.put_env(:indexer, Indexer.Fetcher.OnDemand.TokenBalance.Supervisor, configuration)
@@ -3683,8 +4136,41 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
       compare_item(address, address_json)
     end
 
-    test "check smart contract preload", %{conn: conn} do
-      smart_contract = insert(:smart_contract, address_hash: insert(:contract_address, fetched_coin_balance: 1).hash)
+    test "leaves out the addresses configured in TOP_ADDRESSES_EXCLUDED_ADDRESSES", %{conn: conn} do
+      excluded = insert(:address, fetched_coin_balance: 10, transactions_count: 10)
+      kept = insert(:address, fetched_coin_balance: 5, transactions_count: 5)
+
+      initial = Application.get_env(:explorer, Address)
+
+      Application.put_env(
+        :explorer,
+        Address,
+        Keyword.merge(initial || [], excluded_top_addresses: [to_string(excluded.hash)])
+      )
+
+      on_exit(fn ->
+        if initial,
+          do: Application.put_env(:explorer, Address, initial),
+          else: Application.delete_env(:explorer, Address)
+      end)
+
+      response = conn |> get("/api/v2/addresses") |> json_response(200)
+
+      assert Enum.map(response["items"], & &1["hash"]) == [Address.checksum(kept.hash)]
+      # the exclusion does not touch the supply the percentages are computed against
+      assert response["total_supply"] == to_string(Chain.total_supply())
+
+      sorted_response =
+        conn |> get("/api/v2/addresses", %{"sort" => "transactions_count", "order" => "desc"}) |> json_response(200)
+
+      assert Enum.map(sorted_response["items"], & &1["hash"]) == [Address.checksum(kept.hash)]
+    end
+
+    test "check smart contract properties", %{conn: conn} do
+      smart_contract =
+        insert(:smart_contract,
+          address_hash: insert(:contract_address, fetched_coin_balance: 1, verified: true).hash
+        )
 
       request = get(conn, "/api/v2/addresses")
       response = json_response(request, 200)
@@ -3773,22 +4259,191 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
   end
 
   describe "/addresses/{address_hash}/tabs-counters" do
+    test "token_balances_count excludes scam tokens when hide_scam_addresses is true", %{conn: conn} do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      address = insert(:address)
+
+      legit_balance =
+        insert(:address_current_token_balance_with_token_id_and_fixed_token_type,
+          address: address,
+          token_type: "ERC-20",
+          token_id: Enum.random(1..100_000)
+        )
+
+      scam_balance =
+        insert(:address_current_token_balance_with_token_id_and_fixed_token_type,
+          address: address,
+          token_type: "ERC-20",
+          token_id: Enum.random(1..100_000)
+        )
+
+      insert(:scam_badge_to_address, address_hash: scam_balance.token_contract_address_hash)
+
+      response =
+        conn
+        |> get("/api/v2/addresses/#{address.hash}/tabs-counters")
+        |> json_response(200)
+
+      assert response["token_balances_count"] == 1
+
+      tokens_response =
+        conn
+        |> get("/api/v2/addresses/#{address.hash}/tokens?type=ERC-20")
+        |> json_response(200)
+
+      assert Enum.count(tokens_response["items"]) == 1
+
+      assert List.first(tokens_response["items"])["token"]["address_hash"] ==
+               Address.checksum(legit_balance.token_contract_address_hash)
+    end
+
+    test "token_transfers_count excludes scam tokens when hide_scam_addresses is true", %{conn: conn} do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      address = insert(:address)
+
+      transaction = insert(:transaction) |> with_block()
+
+      legit_transfer =
+        insert(:token_transfer,
+          transaction: transaction,
+          block: transaction.block,
+          block_number: transaction.block_number,
+          to_address: address
+        )
+
+      scam_transfer =
+        insert(:token_transfer,
+          transaction: transaction,
+          block: transaction.block,
+          block_number: transaction.block_number,
+          to_address: address
+        )
+
+      insert(:scam_badge_to_address, address_hash: scam_transfer.token_contract_address_hash)
+
+      response =
+        conn
+        |> get("/api/v2/addresses/#{address.hash}/tabs-counters")
+        |> json_response(200)
+
+      assert response["token_transfers_count"] == 1
+
+      token_transfers_response =
+        conn
+        |> get("/api/v2/addresses/#{address.hash}/token-transfers")
+        |> json_response(200)
+
+      assert Enum.count(token_transfers_response["items"]) == 1
+
+      assert List.first(token_transfers_response["items"])["token"]["address_hash"] ==
+               Address.checksum(legit_transfer.token_contract_address_hash)
+    end
+
+    test "token_balances_count includes scam tokens when show_scam_tokens cookie is true even if hide_scam_addresses is true",
+         %{conn: conn} do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      address = insert(:address)
+
+      insert(:address_current_token_balance_with_token_id_and_fixed_token_type,
+        address: address,
+        token_type: "ERC-20",
+        token_id: Enum.random(1..100_000)
+      )
+
+      scam_balance =
+        insert(:address_current_token_balance_with_token_id_and_fixed_token_type,
+          address: address,
+          token_type: "ERC-20",
+          token_id: Enum.random(1..100_000)
+        )
+
+      insert(:scam_badge_to_address, address_hash: scam_balance.token_contract_address_hash)
+
+      response =
+        conn
+        |> put_req_cookie("show_scam_tokens", "true")
+        |> get("/api/v2/addresses/#{address.hash}/tabs-counters")
+        |> json_response(200)
+
+      assert response["token_balances_count"] == 2
+    end
+
+    test "token_transfers_count includes scam tokens when show_scam_tokens cookie is true even if hide_scam_addresses is true",
+         %{conn: conn} do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      address = insert(:address)
+
+      transaction = insert(:transaction) |> with_block()
+
+      insert(:token_transfer,
+        transaction: transaction,
+        block: transaction.block,
+        block_number: transaction.block_number,
+        to_address: address
+      )
+
+      scam_transfer =
+        insert(:token_transfer,
+          transaction: transaction,
+          block: transaction.block,
+          block_number: transaction.block_number,
+          to_address: address
+        )
+
+      insert(:scam_badge_to_address, address_hash: scam_transfer.token_contract_address_hash)
+
+      response =
+        conn
+        |> put_req_cookie("show_scam_tokens", "true")
+        |> get("/api/v2/addresses/#{address.hash}/tabs-counters")
+        |> json_response(200)
+
+      assert response["token_transfers_count"] == 2
+    end
+
     test "get 200 on non existing address", %{conn: conn} do
       address = build(:address)
 
       request = get(conn, "/api/v2/addresses/#{address.hash}/tabs-counters")
       response = json_response(request, 200)
 
-      assert %{
-               "validations_count" => 0,
-               "transactions_count" => 0,
-               "token_transfers_count" => 0,
-               "token_balances_count" => 0,
-               "logs_count" => 0,
-               "withdrawals_count" => 0,
-               "internal_transactions_count" => 0,
-               "celo_election_rewards_count" => 0
-             } = response
+      expected_response =
+        %{
+          "validations_count" => 0,
+          "transactions_count" => 0,
+          "token_transfers_count" => 0,
+          "token_balances_count" => 0,
+          "logs_count" => 0,
+          "withdrawals_count" => 0,
+          "internal_transactions_count" => 0
+        }
+        |> then(fn expected_response ->
+          case @chain_identity do
+            {:optimism, :celo} -> Map.put(expected_response, "celo_election_rewards_count", 0)
+            _ -> expected_response
+          end
+        end)
+        |> then(fn expected_response ->
+          if @chain_type == :ethereum do
+            Map.put(expected_response, "beacon_deposits_count", 0)
+          else
+            expected_response
+          end
+        end)
+
+      assert expected_response == response
     end
 
     test "get 422 on invalid address", %{conn: conn} do
@@ -3858,8 +4513,6 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           index: x,
           block_number: transaction.block_number,
           transaction_index: transaction.index,
-          block_hash: transaction.block_hash,
-          block_index: x,
           to_address: address
         )
       end
@@ -3902,8 +4555,6 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           index: x,
           block_number: transaction.block_number,
           transaction_index: transaction.index,
-          block_hash: transaction.block_hash,
-          block_index: x,
           from_address: address
         )
       end
@@ -3956,8 +4607,6 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           index: x,
           block_number: transaction.block_number,
           transaction_index: transaction.index,
-          block_hash: transaction.block_hash,
-          block_index: x,
           from_address: address
         )
       end
@@ -4004,8 +4653,6 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           index: x,
           block_number: transaction.block_number,
           transaction_index: transaction.index,
-          block_hash: transaction.block_hash,
-          block_index: x,
           from_address: address
         )
       end
@@ -4401,7 +5048,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
             token_contract_address_hash: token.contract_address_hash
           )
 
-        %Instance{ti | current_token_balance: ctb}
+        %{ti | current_token_balance: ctb}
       end
 
       response =
@@ -4437,7 +5084,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
               token_contract_address_hash: token.contract_address_hash
             )
 
-          %Instance{ti | current_token_balance: current_token_balance}
+          %{ti | current_token_balance: current_token_balance}
         end
         |> Enum.sort_by(&{&1.token_contract_address_hash, &1.token_id}, :desc)
 
@@ -4473,7 +5120,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
               token_contract_address_hash: token.contract_address_hash
             )
 
-          %Instance{ti | current_token_balance: current_token_balance}
+          %{ti | current_token_balance: current_token_balance}
         end
         |> Enum.sort_by(&{&1.token_contract_address_hash, &1.token_id}, :desc)
 
@@ -4523,7 +5170,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
               token_contract_address_hash: token.contract_address_hash
             )
 
-          %Instance{ti | current_token_balance: current_token_balance}
+          %{ti | current_token_balance: current_token_balance}
         end
         |> Enum.sort_by(&{&1.token_contract_address_hash, &1.token_id}, :desc)
 
@@ -4583,7 +5230,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
               token_contract_address_hash: token.contract_address_hash
             )
 
-          %Instance{ti | current_token_balance: current_token_balance}
+          %{ti | current_token_balance: current_token_balance}
         end
         |> Enum.sort_by(&{&1.token_contract_address_hash, &1.token_id}, :desc)
 
@@ -4780,7 +5427,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       token = insert(:token, type: "ERC-1155")
@@ -4804,7 +5451,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       token = insert(:token, type: "ERC-404")
@@ -4828,7 +5475,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       request =
@@ -4904,7 +5551,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       token = insert(:token, type: "ERC-1155")
@@ -4929,7 +5576,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       token = insert(:token, type: "ERC-404")
@@ -4954,7 +5601,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       request =
@@ -5028,7 +5675,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       token = insert(:token, type: "ERC-1155")
@@ -5052,7 +5699,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       token = insert(:token, type: "ERC-404")
@@ -5076,7 +5723,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       request = conn |> get("/api/v2/addresses/#{address.hash}/nft/collections", %{type: "ERC-721"})
@@ -5125,7 +5772,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       token = insert(:token, type: "ERC-1155")
@@ -5151,7 +5798,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       token = insert(:token, type: "ERC-404")
@@ -5177,7 +5824,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
           )
           |> Repo.preload([:token])
 
-        %Instance{ti | current_token_balance: current_token_balance}
+        %{ti | current_token_balance: current_token_balance}
       end
 
       request = conn |> get("/api/v2/addresses/#{address.hash}/nft/collections", %{type: "ERC-721"})
@@ -5251,7 +5898,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
                 )
                 |> Repo.preload([:token])
 
-              %Instance{ti | current_token_balance: current_token_balance}
+              %{ti | current_token_balance: current_token_balance}
             end
             |> Enum.sort_by(&{&1.token_contract_address_hash, &1.token_id}, :desc)
 
@@ -5297,7 +5944,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
                 )
                 |> Repo.preload([:token])
 
-              %Instance{ti | current_token_balance: current_token_balance}
+              %{ti | current_token_balance: current_token_balance}
             end
             |> Enum.sort_by(& &1.token_id, :desc)
 
@@ -5344,7 +5991,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
                 )
                 |> Repo.preload([:token])
 
-              %Instance{ti | current_token_balance: current_token_balance}
+              %{ti | current_token_balance: current_token_balance}
             end
             |> Enum.sort_by(& &1.token_id, :desc)
 
@@ -5376,7 +6023,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
                 )
                 |> Repo.preload([:token])
 
-              %Instance{ti | current_token_balance: current_token_balance}
+              %{ti | current_token_balance: current_token_balance}
             end
             |> Enum.sort_by(& &1.token_id, :desc)
 
@@ -5433,7 +6080,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
                 )
                 |> Repo.preload([:token])
 
-              %Instance{ti | current_token_balance: current_token_balance}
+              %{ti | current_token_balance: current_token_balance}
             end
             |> Enum.sort_by(& &1.token_id, :desc)
 
@@ -5465,7 +6112,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
                 )
                 |> Repo.preload([:token])
 
-              %Instance{ti | current_token_balance: current_token_balance}
+              %{ti | current_token_balance: current_token_balance}
             end
             |> Enum.sort_by(& &1.token_id, :desc)
 
@@ -5499,6 +6146,159 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
       compare_item(Enum.at(collections_1155, 1), Enum.at(response_3rd_page["items"], 0))
       compare_item(Enum.at(collections_1155, 0), Enum.at(response_3rd_page["items"], 1))
+    end
+  end
+
+  if @chain_identity == {:optimism, :celo} do
+    describe "/addresses/{address_hash}/election-rewards" do
+      setup do
+        celo_token = insert(:token)
+        usd_token = insert(:token)
+
+        original_core_contracts_config =
+          Application.get_env(:explorer, Explorer.Chain.Cache.CeloCoreContracts)
+
+        Application.put_env(:explorer, Explorer.Chain.Cache.CeloCoreContracts,
+          contracts: %{
+            "addresses" => %{
+              "Accounts" => [],
+              "Election" => [],
+              "EpochRewards" => [],
+              "FeeHandler" => [],
+              "GasPriceMinimum" => [],
+              "GoldToken" => [
+                %{"address" => to_string(celo_token.contract_address_hash), "updated_at_block_number" => 0}
+              ],
+              "Governance" => [],
+              "LockedGold" => [],
+              "Reserve" => [],
+              "StableToken" => [
+                %{"address" => to_string(usd_token.contract_address_hash), "updated_at_block_number" => 0}
+              ],
+              "Validators" => []
+            }
+          }
+        )
+
+        original_celo_config = Application.get_env(:explorer, :celo)
+
+        on_exit(fn ->
+          Application.put_env(
+            :explorer,
+            Explorer.Chain.Cache.CeloCoreContracts,
+            original_core_contracts_config
+          )
+
+          Application.put_env(:explorer, :celo, original_celo_config)
+        end)
+
+        {:ok, %{celo_token: celo_token, usd_token: usd_token}}
+      end
+
+      test "get empty list on non-existing address", %{conn: conn} do
+        address = build(:address)
+
+        request = get(conn, "/api/v2/addresses/#{address.hash}/celo/election-rewards")
+        # The endpoint requires the address to exist in the database, returns 404 if not found
+        json_response(request, 404)
+      end
+
+      test "get 422 on invalid address", %{conn: conn} do
+        request = get(conn, "/api/v2/addresses/0x/celo/election-rewards")
+
+        assert %{
+                 "errors" => [
+                   %{
+                     "detail" => "Invalid format. Expected ~r/^0x([A-Fa-f0-9]{40})$/",
+                     "source" => %{"pointer" => "/address_hash_param"},
+                     "title" => "Invalid value"
+                   }
+                 ]
+               } = json_response(request, 422)
+      end
+
+      test "paginates election rewards across two pages", %{conn: conn} do
+        address = insert(:address)
+        end_processing_block = insert(:block)
+
+        epoch =
+          insert(:celo_epoch,
+            number: 1,
+            fetched?: true,
+            start_block_number: 0,
+            end_block_number: 17_279,
+            end_processing_block_hash: end_processing_block.hash
+          )
+
+        # Insert 51 rewards with distinct amounts 1..51 for the same address, epoch, and type.
+        # Default sort is desc:epoch_number, asc:type, desc:amount, so within a single epoch+type
+        # rewards are ordered by descending amount: 51, 50, ..., 1.
+        rewards =
+          1..51
+          |> Enum.map(fn i ->
+            insert(:celo_election_reward,
+              account_address_hash: address.hash,
+              epoch_number: epoch.number,
+              type: :voter,
+              amount: i
+            )
+          end)
+          |> Enum.sort_by(& &1.amount.value, :desc)
+
+        request = get(conn, "/api/v2/addresses/#{address.hash}/celo/election-rewards")
+        assert response = json_response(request, 200)
+
+        assert Enum.count(response["items"]) == 50
+        assert response["next_page_params"] != nil
+
+        assert Enum.at(response["items"], 0)["epoch_number"] == epoch.number
+        assert Enum.at(response["items"], 0)["type"] == "voter"
+
+        # First page: amounts 51 down to 2
+        assert Enum.at(response["items"], 0)["amount"] ==
+                 to_string(Enum.at(rewards, 0).amount.value)
+
+        assert Enum.at(response["items"], 49)["amount"] ==
+                 to_string(Enum.at(rewards, 49).amount.value)
+
+        request_2nd_page =
+          get(conn, "/api/v2/addresses/#{address.hash}/celo/election-rewards", response["next_page_params"])
+
+        assert response_2nd_page = json_response(request_2nd_page, 200)
+
+        assert Enum.count(response_2nd_page["items"]) == 1
+        assert response_2nd_page["next_page_params"] == nil
+
+        # Second page: the one reward with the lowest amount
+        assert Enum.at(response_2nd_page["items"], 0)["amount"] ==
+                 to_string(Enum.at(rewards, 50).amount.value)
+      end
+
+      test "rewards for different addresses do not appear in each other's results", %{conn: conn} do
+        address_a = insert(:address)
+        address_b = insert(:address)
+        end_processing_block = insert(:block)
+
+        epoch =
+          insert(:celo_epoch,
+            number: 1,
+            fetched?: true,
+            start_block_number: 0,
+            end_block_number: 17_279,
+            end_processing_block_hash: end_processing_block.hash
+          )
+
+        insert(:celo_election_reward, account_address_hash: address_a.hash, epoch_number: epoch.number, type: :voter)
+        insert(:celo_election_reward, account_address_hash: address_b.hash, epoch_number: epoch.number, type: :voter)
+
+        request_a = get(conn, "/api/v2/addresses/#{address_a.hash}/celo/election-rewards")
+        assert %{"items" => [item_a], "next_page_params" => nil} = json_response(request_a, 200)
+        assert item_a["account"]["hash"] == Address.checksum(address_a.hash)
+
+        request_b = get(conn, "/api/v2/addresses/#{address_b.hash}/celo/election-rewards")
+        assert %{"items" => [item_b], "next_page_params" => nil} = json_response(request_b, 200)
+        assert item_b["account"]["hash"] == Address.checksum(address_b.hash)
+      end
     end
   end
 
@@ -5546,6 +6346,25 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
     end
   end
 
+  defp pending_head_tolerance do
+    Application.get_env(:explorer, PendingOperationsHelper)[:internal_transactions_pending_head_tolerance]
+  end
+
+  defp insert_address_internal_transaction(address, block) do
+    transaction =
+      :transaction
+      |> insert()
+      |> with_block(block)
+
+    insert(:internal_transaction,
+      transaction: transaction,
+      index: 1,
+      block_number: block.number,
+      transaction_index: transaction.index,
+      from_address: address
+    )
+  end
+
   defp compare_item(%Address{} = address, json) do
     assert Address.checksum(address.hash) == json["hash"]
     assert to_string(address.transactions_count) == json["transactions_count"]
@@ -5563,7 +6382,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
     assert internal_transaction.block_number == json["block_number"]
     assert to_string(internal_transaction.gas) == json["gas_limit"]
     assert internal_transaction.index == json["index"]
-    assert to_string(internal_transaction.transaction_hash) == json["transaction_hash"]
+    assert to_string(internal_transaction.transaction.hash) == json["transaction_hash"]
     assert Address.checksum(internal_transaction.from_address_hash) == json["from"]["hash"]
     assert Address.checksum(internal_transaction.to_address_hash) == json["to"]["hash"]
   end
@@ -5583,8 +6402,29 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
     assert to_string(cb.value.value) == json["value"]
     assert cb.block_number == json["block_number"]
 
-    assert Jason.encode!(Repo.get_by(Block, number: cb.block_number).timestamp) =~
-             String.replace(json["block_timestamp"], "Z", "")
+    # The API uses linear interpolation over the fetched set (page_size + 1 items),
+    # so the returned timestamp may be off by up to 1 second from the actual block
+    # timestamp. Allow ±1 second tolerance to account for this artifact.
+    expected_timestamps =
+      Repo.all(
+        from(block in Block,
+          where: block.number == ^cb.block_number,
+          select: block.timestamp
+        )
+      )
+      |> Enum.flat_map(fn ts ->
+        truncated = DateTime.truncate(ts, :second)
+
+        [
+          DateTime.add(truncated, -1, :second),
+          truncated,
+          DateTime.add(truncated, 1, :second)
+        ]
+      end)
+      |> Enum.uniq()
+
+    {:ok, response_timestamp, 0} = DateTime.from_iso8601(json["block_timestamp"])
+    assert DateTime.truncate(response_timestamp, :second) in expected_timestamps
   end
 
   defp compare_item(%Token{} = token, json) do
@@ -5604,6 +6444,7 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
     assert to_string(log.transaction_hash) == json["transaction_hash"]
     assert json["block_number"] == log.block_number
     assert json["block_hash"] == to_string(log.block_hash)
+    assert json["block_timestamp"] != nil
   end
 
   defp compare_item(%Withdrawal{} = withdrawal, json) do
@@ -5756,6 +6597,35 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
 
   defp value("ERC-721", _), do: 1
   defp value(_, nft), do: nft.current_token_balance.value
+
+  defp sort_transactions_by_value(transactions, order) do
+    Enum.sort(transactions, fn a, b ->
+      case Decimal.compare(Wei.to(a.value, :wei), Wei.to(b.value, :wei)) do
+        :lt -> order == :asc
+        :gt -> order == :desc
+        :eq -> compare_transactions_default_order(a, b)
+      end
+    end)
+  end
+
+  defp compare_transactions_default_order(a, b) do
+    case {
+      compare_values(a.block_number, b.block_number),
+      compare_values(a.index, b.index),
+      DateTime.compare(a.inserted_at, b.inserted_at),
+      compare_values(to_string(a.hash), to_string(b.hash))
+    } do
+      {:lt, _, _, _} -> false
+      {:eq, :lt, _, _} -> false
+      {:eq, :eq, :lt, _} -> false
+      {:eq, :eq, :eq, :gt} -> false
+      _ -> true
+    end
+  end
+
+  defp compare_values(a, b) when a < b, do: :lt
+  defp compare_values(a, b) when a > b, do: :gt
+  defp compare_values(_, _), do: :eq
 
   defp check_paginated_response(first_page_resp, second_page_resp, list) do
     assert Enum.count(first_page_resp["items"]) == 50

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Withdrawal do
   @moduledoc """
   A stored representation of withdrawal introduced in [EIP-4895](https://eips.ethereum.org/EIPS/eip-4895)
@@ -6,6 +7,7 @@ defmodule Explorer.Chain.Withdrawal do
   use Explorer.Schema
 
   alias Explorer.Chain.{Address, Block, Hash, Wei}
+  alias Explorer.Chain.Cache.Counters.{LastFetchedCounter, WithdrawalsSum}
   alias Explorer.PagingOptions
 
   @required_attrs ~w(index validator_index amount address_hash block_hash)a
@@ -84,6 +86,16 @@ defmodule Explorer.Chain.Withdrawal do
     )
   end
 
+  @spec address_hash_to_withdrawals_existence_query(Hash.Address.t()) :: Ecto.Query.t()
+  def address_hash_to_withdrawals_existence_query(address_hash) do
+    from(withdrawal in __MODULE__,
+      left_join: block in assoc(withdrawal, :block),
+      where: withdrawal.address_hash == ^address_hash,
+      where: block.consensus == true,
+      select: 1
+    )
+  end
+
   @spec blocks_without_withdrawals_query(non_neg_integer()) :: Ecto.Query.t()
   def blocks_without_withdrawals_query(from_block) do
     from(withdrawal in __MODULE__,
@@ -102,5 +114,36 @@ defmodule Explorer.Chain.Withdrawal do
       select: withdrawal,
       order_by: [desc: :index]
     )
+  end
+
+  @doc """
+  Upserts the count of all withdrawals into the `last_fetched_counters` table.
+  """
+  @spec upsert_count_withdrawals(non_neg_integer()) :: {:ok, any()} | {:error, any()}
+  def upsert_count_withdrawals(index) do
+    current_value = LastFetchedCounter.get("withdrawals_count")
+
+    if index > current_value do
+      LastFetchedCounter.upsert(%{
+        counter_type: "withdrawals_count",
+        value: index
+      })
+    end
+  end
+
+  @doc """
+  Fetches the count of withdrawals from the cache and adds 1 to it.
+  """
+  @spec count_withdrawals_from_cache(Keyword.t()) :: Decimal.t()
+  def count_withdrawals_from_cache(options \\ []) do
+    "withdrawals_count" |> LastFetchedCounter.get(options) |> Decimal.add(1)
+  end
+
+  @doc """
+  Fetches the sum of withdrawals from the cache.
+  """
+  @spec sum_withdrawals_from_cache(Keyword.t()) :: Decimal.t() | nil
+  def sum_withdrawals_from_cache(options \\ []) do
+    WithdrawalsSum.fetch(options)
   end
 end

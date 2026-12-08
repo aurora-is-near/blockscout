@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Utils.RuntimeEnvHelper do
   @moduledoc """
   A module that provides runtime access to environment variables with a similar
@@ -16,12 +17,7 @@ defmodule Utils.RuntimeEnvHelper do
   ```elixir
   defmodule MyModule do
     use Utils.RuntimeEnvHelper,
-      mud_enabled?: [:explorer, [Explorer.Chain.Mud, :enabled]],
       api_enabled?: [:block_scout_web, :api_enabled]
-
-    pipeline :mud do
-      plug(CheckFeature, feature_check: &mud_enabled?/0)
-    end
 
     def process do
       if api_enabled?() do
@@ -38,8 +34,20 @@ defmodule Utils.RuntimeEnvHelper do
     # Generate the runtime env module name
     sibling_module = Module.concat(caller_module, "__RuntimeEnvs__")
 
+    # Resolve __MODULE__ in paths before injecting into sibling module
+    resolved_env_vars =
+      Enum.map(env_vars, fn {var_name, path} ->
+        resolved_path =
+          Macro.postwalk(path, fn
+            {:__MODULE__, _, _} -> caller_module
+            node -> node
+          end)
+
+        {var_name, resolved_path}
+      end)
+
     sibling_module_body =
-      for {var_name, path} <- env_vars do
+      for {var_name, path} <- resolved_env_vars do
         quote do
           def unquote(var_name)() do
             # credo:disable-for-next-line Credo.Check.Design.AliasUsage

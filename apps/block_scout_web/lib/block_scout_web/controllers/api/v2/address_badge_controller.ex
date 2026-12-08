@@ -1,7 +1,9 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.AddressBadgeController do
   require Logger
   use BlockScoutWeb, :controller
 
+  alias BlockScoutWeb.AuthenticationHelper
   alias Explorer.Chain
   alias Explorer.Chain.Address.ScamBadgeToAddress
   alias Plug.Conn
@@ -17,7 +19,7 @@ defmodule BlockScoutWeb.API.V2.AddressBadgeController do
         } = params
       )
       when is_list(address_hashes) do
-    with :ok <- check_sensitive_endpoint_api_key(params["api_key"]),
+    with :ok <- AuthenticationHelper.validate_sensitive_endpoints_api_key(params["api_key"]),
          valid_address_hashes = filter_address_hashes(address_hashes),
          {_num_of_inserted, badge_to_address_list} <- ScamBadgeToAddress.add(valid_address_hashes) do
       conn
@@ -38,7 +40,7 @@ defmodule BlockScoutWeb.API.V2.AddressBadgeController do
         } = params
       )
       when is_list(address_hashes) do
-    with :ok <- check_sensitive_endpoint_api_key(params["api_key"]),
+    with :ok <- AuthenticationHelper.validate_sensitive_endpoints_api_key(params["api_key"]),
          valid_address_hashes = filter_address_hashes(address_hashes),
          {_num_of_deleted, badge_to_address_list} <- ScamBadgeToAddress.delete(valid_address_hashes) do
       conn
@@ -54,8 +56,8 @@ defmodule BlockScoutWeb.API.V2.AddressBadgeController do
 
   def show_badge_addresses(conn, _) do
     with {:ok, body, _conn} <- Conn.read_body(conn, []),
-         {:ok, %{"api_key" => provided_api_key}} <- Jason.decode(body),
-         :ok <- check_sensitive_endpoint_api_key(provided_api_key) do
+         {:ok, %{"api_key" => provided_api_key}} <- Utils.JSON.decode(body),
+         :ok <- AuthenticationHelper.validate_sensitive_endpoints_api_key(provided_api_key) do
       badge_to_address_list = ScamBadgeToAddress.get(@api_true)
 
       conn
@@ -66,14 +68,6 @@ defmodule BlockScoutWeb.API.V2.AddressBadgeController do
     else
       _ ->
         {:error, :not_found}
-    end
-  end
-
-  defp check_sensitive_endpoint_api_key(provided_api_key) do
-    with {:sensitive_endpoints_api_key, api_key} when not is_nil(api_key) <-
-           {:sensitive_endpoints_api_key, Application.get_env(:block_scout_web, :sensitive_endpoints_api_key)},
-         {:api_key, ^api_key} <- {:api_key, provided_api_key} do
-      :ok
     end
   end
 

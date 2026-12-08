@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Market do
   @moduledoc """
   Context for data related to the cryptocurrency market.
@@ -5,7 +6,6 @@ defmodule Explorer.Market do
 
   use GenServer
 
-  require Logger
   alias Explorer.Helper
   alias Explorer.Market.Fetcher.Coin, as: CoinFetcher
   alias Explorer.Market.Fetcher.History, as: HistoryFetcher
@@ -37,8 +37,7 @@ defmodule Explorer.Market do
   def handle_continue(attempt, _state) do
     attempt |> Kernel.**(3) |> :timer.seconds() |> :timer.sleep()
 
-    case Node.list()
-         |> Enum.filter(&Helper.indexer_node?/1) do
+    case Node.list() |> Enum.filter(&Helper.indexer_node?/1) do
       [] ->
         if attempt < 5 do
           {:noreply, nil, {:continue, attempt + 1}}
@@ -121,6 +120,21 @@ defmodule Explorer.Market do
     |> DateTime.to_date()
     |> MarketHistory.price_at_date(false, options)
     |> MarketHistory.to_token()
+  end
+
+  @doc """
+  Retrieves native coin exchange rates for the specified dates.
+
+  The returned map is keyed by date and does not contain entries for dates
+  without market history.
+  """
+  @spec get_coin_exchange_rates_at_dates([Date.t()], Keyword.t()) :: %{Date.t() => Token.t()}
+  def get_coin_exchange_rates_at_dates(dates, options) do
+    dates
+    |> MarketHistory.prices_at_dates(false, options)
+    |> Map.new(fn market_history ->
+      {market_history.date, MarketHistory.to_token(market_history)}
+    end)
   end
 
   @doc """

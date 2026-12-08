@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Block.Realtime.FetcherTest do
   use EthereumJSONRPC.Case, async: false
   use Explorer.DataCase
@@ -17,11 +18,12 @@ defmodule Indexer.Block.Realtime.FetcherTest do
     InternalTransaction,
     ReplacedTransaction,
     Token,
-    TokenBalance,
     UncleBlock
   }
 
   alias Indexer.Fetcher.OnDemand.ContractCreator, as: ContractCreatorOnDemand
+  alias Indexer.Fetcher.TokenBalance.Current, as: TokenBalanceCurrent
+  alias Indexer.Fetcher.TokenBalance.Historical, as: TokenBalanceHistorical
 
   @moduletag capture_log: true
 
@@ -42,13 +44,17 @@ defmodule Indexer.Block.Realtime.FetcherTest do
         trace_block: "http://54.144.107.14:8545"
       )
 
+    start_supervised!({Task.Supervisor, name: Indexer.TaskSupervisor})
+
     block_fetcher = %Indexer.Block.Fetcher{
       broadcast: false,
       callback_module: Realtime.Fetcher,
-      json_rpc_named_arguments: core_json_rpc_named_arguments
+      json_rpc_named_arguments: core_json_rpc_named_arguments,
+      task_supervisor: Indexer.TaskSupervisor
     }
 
-    TokenBalance.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+    TokenBalanceHistorical.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+    TokenBalanceCurrent.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
     CoinBalanceRealtime.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
     {:ok, _pid} = ContractCreatorOnDemand.start_link([[], []])
 
@@ -91,9 +97,7 @@ defmodule Indexer.Block.Realtime.FetcherTest do
 
       InternalTransaction.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
 
-      UncleBlock.Supervisor.Case.start_supervised!(
-        block_fetcher: %Indexer.Block.Fetcher{json_rpc_named_arguments: json_rpc_named_arguments}
-      )
+      UncleBlock.Supervisor.Case.start_supervised!(block_fetcher: block_fetcher)
 
       ReplacedTransaction.Supervisor.Case.start_supervised!()
 
@@ -602,9 +606,7 @@ defmodule Indexer.Block.Realtime.FetcherTest do
 
       InternalTransaction.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
 
-      UncleBlock.Supervisor.Case.start_supervised!(
-        block_fetcher: %Indexer.Block.Fetcher{json_rpc_named_arguments: json_rpc_named_arguments}
-      )
+      UncleBlock.Supervisor.Case.start_supervised!(block_fetcher: block_fetcher)
 
       Indexer.Fetcher.Filecoin.AddressInfo.Supervisor.Case.start_supervised!(
         json_rpc_named_arguments: json_rpc_named_arguments
@@ -863,9 +865,7 @@ defmodule Indexer.Block.Realtime.FetcherTest do
 
         InternalTransaction.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
 
-        UncleBlock.Supervisor.Case.start_supervised!(
-          block_fetcher: %Indexer.Block.Fetcher{json_rpc_named_arguments: json_rpc_named_arguments}
-        )
+        UncleBlock.Supervisor.Case.start_supervised!(block_fetcher: block_fetcher)
 
         ReplacedTransaction.Supervisor.Case.start_supervised!()
 
@@ -1347,6 +1347,44 @@ defmodule Indexer.Block.Realtime.FetcherTest do
       assert %{consensus: false} = block_1_old
       assert %{consensus: false} = block_2_old
       assert %{consensus: true} = block_1_new
+    end
+  end
+
+  if Application.compile_env(:explorer, :chain_type) == :filecoin do
+    describe "fetch_and_import_block/3" do
+      test "records a null round at the head instead of reporting a fetch error", %{
+        block_fetcher: %Indexer.Block.Fetcher{} = block_fetcher,
+        json_rpc_named_arguments: json_rpc_named_arguments
+      } do
+        if json_rpc_named_arguments[:transport] == EthereumJSONRPC.Mox do
+          EthereumJSONRPC.Mox
+          |> expect(:json_rpc, fn [%{id: id, method: "eth_getBlockByNumber", params: ["0x61FFDA", true]}], _ ->
+            {:ok,
+             [
+               %{
+                 id: id,
+                 jsonrpc: "2.0",
+                 error: %{code: 12, message: "requested epoch was a null round (6422490)"}
+               }
+             ]}
+          end)
+          # Nothing was fetched, so any follow-up request (e.g. beneficiaries) is an empty batch
+          |> stub(:json_rpc, fn [], _ -> {:ok, []} end)
+
+          # The epoch may already have been queued as missing before being recognized as a null round
+          insert(:missing_block_range, from_number: 6_422_490, to_number: 6_422_490)
+
+          log =
+            ExUnit.CaptureLog.capture_log(fn ->
+              Realtime.Fetcher.fetch_and_import_block(6_422_490, block_fetcher, false)
+            end)
+
+          assert [6_422_490] == Explorer.Chain.NullRoundHeight |> Explorer.Repo.all() |> Enum.map(& &1.height)
+          assert [] == Explorer.Repo.all(Explorer.Utility.MissingBlockRange)
+          refute log =~ "failed to fetch block"
+          assert log =~ "null round"
+        end
+      end
     end
   end
 end

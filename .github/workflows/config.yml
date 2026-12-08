@@ -1,38 +1,26 @@
-name: Blockscout
+name: Blockscout main CI
 
 on:
   push:
     branches:
       - master
-      - production-arbitrum
-      - production-core
-      - production-eth-sepolia
-      - production-filecoin
-      - production-fuse
-      - production-optimism
-      - production-immutable
-      - production-iota
-      - production-lukso
-      - production-rsk
-      - production-sokol
-      - production-xdai
-      - production-zkevm
-      - production-zksync
-      - staging-l2
+      - dev
     paths-ignore:
       - "CHANGELOG.md"
       - "**/README.md"
       - "docker/*"
       - "docker-compose/*"
+  workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
     branches:
       - master
+      - dev
 
 env:
   MIX_ENV: test
-  OTP_VERSION: '27.3.4.6'
-  ELIXIR_VERSION: '1.19.4'
+  OTP_VERSION: '29.1.2'
+  ELIXIR_VERSION: '1.20.5'
   ACCOUNT_AUTH0_DOMAIN: "blockscoutcom.us.auth0.com"
 
 jobs:
@@ -54,14 +42,13 @@ jobs:
               "arbitrum",
               "arc",
               "blackfort",
+              "eden",
               "ethereum",
               "filecoin",
               "optimism",
               "optimism-celo",
-              "polygon_zkevm",
               "rsk",
               "scroll",
-              "shibarium",
               "stability",
               "zetachain",
               "zilliqa",
@@ -85,7 +72,7 @@ jobs:
               ciLabels.includes("ci:" + chainType)
             );
 
-            // Chain type matrix we use in PRs to master branch
+            // Chain type matrix we use in PRs to master/dev branches
             const ciChainTypes = labeledChainTypes.length > 0 ? labeledChainTypes : defaultChainTypes;
 
             // Check for bridged tokens label
@@ -138,6 +125,11 @@ jobs:
           key: ${{ runner.os }}-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-${{ env.MIX_ENV }}-deps-mixlockhash-${{ hashFiles('mix.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-${{ env.MIX_ENV }}-deps-mixlockhash-
+
+      - name: Install FFmpeg development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavdevice-dev
 
       - name: Conditionally build Mix deps cache
         if: steps.deps-cache.outputs.cache-hit != 'true'
@@ -827,3 +819,4 @@ jobs:
           CHAIN_TYPE: ${{ matrix.chain-type != 'default' && matrix.chain-type || '' }}
           WETH_TOKEN_TRANSFERS_FILTERING_ENABLED: "true"
           BRIDGED_TOKENS_ENABLED: ${{ matrix.bridged-tokens }}
+          DISABLE_WEBAPP: "false"

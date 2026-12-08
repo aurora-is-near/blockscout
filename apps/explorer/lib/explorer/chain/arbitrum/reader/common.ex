@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Arbitrum.Reader.Common do
   @moduledoc """
     Provides common database query functions for Arbitrum-specific data that are shared
@@ -30,9 +31,11 @@ defmodule Explorer.Chain.Arbitrum.Reader.Common do
   import Explorer.Chain, only: [select_repo: 1, string_to_full_hash: 1]
 
   alias Explorer.Chain.Arbitrum.{
-    BatchBlock,
     DaMultiPurposeRecord,
-    L1Batch
+    L1Batch,
+    LifecycleTransaction,
+    Message,
+    RollupBlockConfirmation
   }
 
   alias Explorer.Chain.Block, as: FullBlock
@@ -42,22 +45,57 @@ defmodule Explorer.Chain.Arbitrum.Reader.Common do
   @doc """
     Retrieves the number of the highest confirmed rollup block.
 
+    The number is the highest `top` of the table of confirmations. This block can be
+    above the blocks that the instance indexes.
+
     ## Parameters
     - `options`: A keyword list of options:
       - `:api?` - Whether the function is being called from an API context.
 
     ## Returns
-    - The number of the highest confirmed rollup block, or `nil` if no confirmed rollup blocks are found.
+    - The number of the highest confirmed rollup block, or `nil` if no confirmation is found.
   """
   @spec highest_confirmed_block(api?: boolean()) :: FullBlock.block_number() | nil
   def highest_confirmed_block(options) do
     query =
       from(
-        rb in BatchBlock,
-        where: not is_nil(rb.confirmation_id),
-        select: rb.block_number,
-        order_by: [desc: rb.block_number],
+        confirmation in RollupBlockConfirmation,
+        select: confirmation.top,
+        order_by: [desc: confirmation.top],
         limit: 1
+      )
+
+    select_repo(options).one(query)
+  end
+
+  @doc """
+    Retrieves the parent chain transaction that confirms the given rollup block.
+
+    A rollup block is confirmed if a confirmation with `top` not below the block
+    exists. The owner of the block is the confirmation with the lowest such `top`.
+    The function reads the owner through the index on `top` with one query.
+
+    ## Parameters
+    - `rollup_block_number`: The number of the rollup block.
+    - `options`: A keyword list of options:
+      - `:api?` - Whether the function is being called from an API context.
+
+    ## Returns
+    - The `Explorer.Chain.Arbitrum.LifecycleTransaction` of the owner, or `nil` if the
+      rollup block is not confirmed.
+  """
+  @spec confirmation_transaction_for_rollup_block(FullBlock.block_number(), api?: boolean()) ::
+          LifecycleTransaction.t() | nil
+  def confirmation_transaction_for_rollup_block(rollup_block_number, options)
+      when is_integer(rollup_block_number) and rollup_block_number >= 0 do
+    query =
+      from(
+        confirmation in RollupBlockConfirmation,
+        join: transaction in assoc(confirmation, :confirmation_transaction),
+        where: confirmation.top >= ^rollup_block_number,
+        order_by: [asc: confirmation.top],
+        limit: 1,
+        select: transaction
       )
 
     select_repo(options).one(query)
@@ -133,5 +171,81 @@ defmodule Explorer.Chain.Arbitrum.Reader.Common do
     items = select_repo(options).all(latest_batches_query)
 
     Instrumenter.prepare_batch_metric(items)
+  end
+
+  @doc """
+    Gets information about the latest deposit (L1->L2 message) and calculates the average
+    time between deposits, in seconds.
+
+    ## Parameters
+    - `options`: A keyword list of options:
+      - `:api?` - Whether the function is being called from an API context.
+
+    ## Returns
+    - `{:ok, %{latest_deposit_l1_number: number, latest_deposit_timestamp: timestamp, average_deposit_time: seconds}}`
+      if deposits are found
+    - `{:error, :not_found}` if no deposits are found
+  """
+  @spec get_latest_deposit_info(api?: boolean()) ::
+          {:ok,
+           %{
+             latest_deposit_l1_number: non_neg_integer(),
+             latest_deposit_timestamp: DateTime.t(),
+             average_deposit_time: non_neg_integer()
+           }}
+          | {:error, :not_found}
+  def get_latest_deposit_info(options) do
+    query =
+      from(m in Message,
+        where: m.direction == :to_l2 and not is_nil(m.origination_timestamp),
+        order_by: [desc: m.message_id],
+        limit: 100,
+        select: %{
+          number: m.originating_transaction_block_number,
+          timestamp: m.origination_timestamp
+        }
+      )
+
+    items = select_repo(options).all(query)
+
+    Instrumenter.prepare_deposit_metric(items)
+  end
+
+  @doc """
+    Gets information about the latest withdrawal (L2->L1 message) and calculates the average
+    time between withdrawals, in seconds.
+
+    ## Parameters
+    - `options`: A keyword list of options:
+      - `:api?` - Whether the function is being called from an API context.
+
+    ## Returns
+    - `{:ok, %{latest_withdrawal_l2_number: number, latest_withdrawal_timestamp: timestamp, average_withdrawal_time: seconds}}`
+      if withdrawals are found
+    - `{:error, :not_found}` if no withdrawals are found
+  """
+  @spec get_latest_withdrawal_info(api?: boolean()) ::
+          {:ok,
+           %{
+             latest_withdrawal_l2_number: non_neg_integer(),
+             latest_withdrawal_timestamp: DateTime.t(),
+             average_withdrawal_time: non_neg_integer()
+           }}
+          | {:error, :not_found}
+  def get_latest_withdrawal_info(options) do
+    query =
+      from(m in Message,
+        where: m.direction == :from_l2 and not is_nil(m.origination_timestamp),
+        order_by: [desc: m.message_id],
+        limit: 100,
+        select: %{
+          number: m.originating_transaction_block_number,
+          timestamp: m.origination_timestamp
+        }
+      )
+
+    items = select_repo(options).all(query)
+
+    Instrumenter.prepare_withdrawal_metric(items)
   end
 end

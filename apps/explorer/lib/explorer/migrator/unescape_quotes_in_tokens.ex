@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.UnescapeQuotesInTokens do
   @moduledoc """
   Unescapes single and double quotes in `name` and `symbol` token fields
@@ -51,7 +52,10 @@ defmodule Explorer.Migrator.UnescapeQuotesInTokens do
         }
       end)
 
-    Repo.insert_all(Token, params, on_conflict: {:replace, [:name, :symbol]}, conflict_target: :contract_address_hash)
+    {count, _} =
+      Repo.insert_all(Token, params, on_conflict: {:replace, [:name, :symbol]}, conflict_target: :contract_address_hash)
+
+    count
   end
 
   @impl FillingMigration

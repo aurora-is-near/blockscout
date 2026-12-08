@@ -1,12 +1,13 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.AddressChannelTest do
   use BlockScoutWeb.ChannelCase,
-    # ETS tables are shared in `Explorer.Chain.Cache.Counters.AddressesCount`
+    # cache is shared in `Explorer.Chain.Cache.Counters.AddressesAggregates`
     async: false
 
   alias BlockScoutWeb.UserSocket
   alias BlockScoutWeb.Notifier
   alias Explorer.Chain.Wei
-  alias Explorer.Chain.Cache.Counters.AddressesCount
+  alias Explorer.Chain.Cache.Counters.AddressesAggregates
 
   test "subscribed user is notified of new_address count event" do
     topic = "addresses_old:new_address"
@@ -14,8 +15,7 @@ defmodule BlockScoutWeb.AddressChannelTest do
 
     address = insert(:address)
 
-    start_supervised!(AddressesCount)
-    AddressesCount.consolidate()
+    AddressesAggregates.consolidate()
 
     Notifier.handle_event({:chain_event, :addresses, :realtime, [address]})
 
@@ -57,8 +57,7 @@ defmodule BlockScoutWeb.AddressChannelTest do
       {:ok, balance} = Wei.cast(1)
       address_with_balance = %{address | fetched_coin_balance: balance}
 
-      start_supervised!(AddressesCount)
-      AddressesCount.consolidate()
+      AddressesAggregates.consolidate()
 
       Notifier.handle_event({:chain_event, :addresses, :realtime, [address_with_balance]})
 
@@ -69,8 +68,7 @@ defmodule BlockScoutWeb.AddressChannelTest do
     end
 
     test "not notified of balance_update if fetched_coin_balance is nil", %{address: address} do
-      start_supervised!(AddressesCount)
-      AddressesCount.consolidate()
+      AddressesAggregates.consolidate()
 
       Notifier.handle_event({:chain_event, :addresses, :realtime, [address]})
 
@@ -165,9 +163,9 @@ defmodule BlockScoutWeb.AddressChannelTest do
           :internal_transaction,
           transaction: transaction,
           from_address: address,
+          transaction_index: transaction.index,
           index: 0,
-          block_hash: transaction.block_hash,
-          block_index: 0
+          block_number: transaction.block_number
         )
 
       Notifier.handle_event({:chain_event, :internal_transactions, :realtime, [internal_transaction]})
@@ -183,7 +181,7 @@ defmodule BlockScoutWeb.AddressChannelTest do
                      :timer.seconds(5)
 
       assert address_hash == address.hash
-      assert {transaction_hash, index} == {internal_transaction.transaction_hash, internal_transaction.index}
+      assert {transaction_hash, index} == {transaction.hash, internal_transaction.index}
     end
 
     test "notified of new_internal_transaction for matching to_address", %{address: address, topic: topic} do
@@ -194,11 +192,10 @@ defmodule BlockScoutWeb.AddressChannelTest do
 
       internal_transaction =
         insert(:internal_transaction,
-          transaction: transaction,
           to_address: address,
+          transaction_index: transaction.index,
           index: 0,
-          block_hash: transaction.block_hash,
-          block_index: 0
+          block_number: transaction.block_number
         )
 
       Notifier.handle_event({:chain_event, :internal_transactions, :realtime, [internal_transaction]})
@@ -208,13 +205,19 @@ defmodule BlockScoutWeb.AddressChannelTest do
                        event: "internal_transaction",
                        payload: %{
                          address: %{hash: address_hash},
-                         internal_transaction: %{transaction_hash: transaction_hash, index: index}
+                         internal_transaction: %{
+                           block_number: block_number,
+                           transaction_index: transaction_index,
+                           index: index
+                         }
                        }
                      },
                      :timer.seconds(5)
 
       assert address_hash == address.hash
-      assert {transaction_hash, index} == {internal_transaction.transaction_hash, internal_transaction.index}
+
+      assert {block_number, transaction_index, index} ==
+               {internal_transaction.block_number, internal_transaction.transaction_index, internal_transaction.index}
     end
 
     test "not notified twice of new_internal_transaction if to and from address are equal", %{
@@ -228,12 +231,11 @@ defmodule BlockScoutWeb.AddressChannelTest do
 
       internal_transaction =
         insert(:internal_transaction,
-          transaction: transaction,
           from_address: address,
           to_address: address,
+          transaction_index: transaction.index,
           index: 0,
-          block_hash: transaction.block_hash,
-          block_index: 0
+          block_number: transaction.block_number
         )
 
       Notifier.handle_event({:chain_event, :internal_transactions, :realtime, [internal_transaction]})
@@ -243,13 +245,13 @@ defmodule BlockScoutWeb.AddressChannelTest do
                        event: "internal_transaction",
                        payload: %{
                          address: %{hash: address_hash},
-                         internal_transaction: %{transaction_hash: transaction_hash, index: index}
+                         internal_transaction: %{transaction_index: transaction_index, index: index}
                        }
                      },
                      :timer.seconds(5)
 
       assert address_hash == address.hash
-      assert {transaction_hash, index} == {internal_transaction.transaction_hash, internal_transaction.index}
+      assert {transaction_index, index} == {internal_transaction.transaction_index, internal_transaction.index}
 
       refute_receive _, 100, "Received duplicate broadcast."
     end

@@ -1,10 +1,10 @@
-name: Generate Swagger
+name: Generate OpenAPI Specs
 
 on:
   push:
     branches:
       - master
-      - np-integrate-open-api-spex
+      - dev
     paths-ignore:
       - "CHANGELOG.md"
       - "**/README.md"
@@ -15,9 +15,9 @@ on:
     types: [published]
 
 env:
-  OTP_VERSION: '27.3.4.6'
-  ELIXIR_VERSION: '1.19.4'
-  RELEASE_VERSION: 9.3.2
+  OTP_VERSION: '29.1.2'
+  ELIXIR_VERSION: '1.20.5'
+  RELEASE_VERSION: 12.1.0
 
 jobs:
   matrix-builder:
@@ -34,20 +34,22 @@ jobs:
             const chainTypes = [
               "default",
               "arbitrum",
+              "arc",
               "blackfort",
+              "eden",
               "ethereum",
               "filecoin",
+              "neon",
               "optimism",
               "optimism-celo",
-              "polygon_zkevm",
               "rsk",
               "scroll",
               "shibarium",
               "stability",
+              "suave",
               "zetachain",
               "zilliqa",
-              "zksync",
-              "neon"
+              "zksync"
             ];
 
             const matrix = { "chain-type": ${{ 'chainTypes' }} };
@@ -84,6 +86,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-${{ env.MIX_ENV }}-deps-mixlockhash-
 
+      - name: Install FFmpeg development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavdevice-dev
       - name: Conditionally build Mix deps cache
         if: steps.deps-cache.outputs.cache-hit != 'true'
         run: |
@@ -124,7 +130,7 @@ jobs:
 
       - name: mix openapi.spec.yaml
         run: |
-          mix openapi.spec.yaml --spec BlockScoutWeb.ApiSpec openapi.${{ matrix.chain-type }}.yaml --start-app=false
+          mix openapi.spec.yaml --spec BlockScoutWeb.Specs.Public openapi.${{ matrix.chain-type }}.yaml --start-app=false
         env:
           CHAIN_TYPE: ${{ matrix.chain-type != 'default' && matrix.chain-type || '' }}
 
@@ -163,19 +169,82 @@ jobs:
           merge-multiple: true
           path: temp-specs
 
+      - name: Merge all OpenAPI specs into all-in-one spec
+        run: |
+          npm install js-yaml
+          cat > merge-specs.js << 'SCRIPT_EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const yaml = require('js-yaml');
+
+          const specDir = './temp-specs';
+          const outputFile = path.join(specDir, 'openapi.all.yaml');
+
+          const files = fs.readdirSync(specDir)
+            .filter(f => f.endsWith('.yaml'))
+            .sort();
+
+          let merged = null;
+
+          for (const file of files) {
+            const content = yaml.load(fs.readFileSync(path.join(specDir, file), 'utf8'));
+            if (!merged) {
+              merged = JSON.parse(JSON.stringify(content));
+              continue;
+            }
+            // Union merge paths (first definition wins for duplicates)
+            if (content.paths) {
+              merged.paths = merged.paths || {};
+              for (const [p, def] of Object.entries(content.paths)) {
+                if (!merged.paths[p]) {
+                  merged.paths[p] = def;
+                }
+              }
+            }
+            // Union merge components (first definition wins for duplicates)
+            if (content.components) {
+              merged.components = merged.components || {};
+              for (const [section, defs] of Object.entries(content.components)) {
+                if (!merged.components[section]) {
+                  merged.components[section] = defs;
+                } else {
+                  for (const [name, def] of Object.entries(defs)) {
+                    if (!merged.components[section][name]) {
+                      merged.components[section][name] = def;
+                    }
+                  }
+                }
+              }
+            }
+            // Union merge tags (by name)
+            if (content.tags) {
+              merged.tags = merged.tags || [];
+              const existingTagNames = new Set(merged.tags.map(t => t.name));
+              for (const tag of content.tags) {
+                if (!existingTagNames.has(tag.name)) {
+                  merged.tags.push(tag);
+                  existingTagNames.add(tag.name);
+                }
+              }
+            }
+          }
+
+          fs.writeFileSync(outputFile, yaml.dump(merged, { lineWidth: -1 }));
+          console.log(`Merged ${files.length} specs into ${outputFile}`);
+          SCRIPT_EOF
+          node merge-specs.js
+
       - name: Create specs directory structure
         run: |
-          VERSION=${{ github.event_name == 'release' && env.RELEASE_VERSION || 'master' }}
+          VERSION=${{ github.event_name == 'release' && env.RELEASE_VERSION || (github.ref_name == 'dev' && 'dev' || 'master') }}
 
           for SPEC_FILE in temp-specs/*; do
             if [ -f "$SPEC_FILE" ]; then
-              # Extract chain type from filename
-              CHAIN_TYPE=$(echo $SPEC_FILE | cut -d'.' -f2)
+              FILENAME=$(basename "$SPEC_FILE")
               
-              # Create directory
+              # Extract chain type from filename (openapi.CHAINTYPE.yaml)
+              CHAIN_TYPE=$(echo "$FILENAME" | sed 's/openapi\.\(.*\)\.yaml/\1/')
               mkdir -p "api-specs/blockscout/${VERSION}/${CHAIN_TYPE}"
-              
-              # Copy spec files
               cp "$SPEC_FILE" "api-specs/blockscout/${VERSION}/${CHAIN_TYPE}/swagger.yaml"
             fi
           done

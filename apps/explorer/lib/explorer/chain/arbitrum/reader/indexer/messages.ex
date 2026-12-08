@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Arbitrum.Reader.Indexer.Messages do
   @moduledoc """
     Provides functions for querying and managing Arbitrum cross-chain messages in the Blockscout indexer.
@@ -10,7 +11,7 @@ defmodule Explorer.Chain.Arbitrum.Reader.Indexer.Messages do
     - Tracking of L2-to-L1 message executions on L1
   """
 
-  import Ecto.Query, only: [dynamic: 2, from: 2, limit: 2, order_by: 2, select: 3, where: 3]
+  import Ecto.Query
 
   alias Explorer.Chain.Arbitrum.{
     L1Execution,
@@ -51,16 +52,53 @@ defmodule Explorer.Chain.Arbitrum.Reader.Indexer.Messages do
   end
 
   @doc """
-    Retrieves the number of the earliest L1 block where an L1-to-L2 message was discovered.
+    Retrieves the highest message ID for an L1-to-L2 message that has both the originating transaction information and has been relayed on L2, within or before a specified safe L1 block.
+
+    This function filters messages to only include those whose originating
+    transaction occurred at or before the safe block number, ensuring that
+    only finalized L1 data is considered.
+
+    ## Parameters
+    - `safe_block`: The L1 block number threshold. Only messages with
+      originating transaction block numbers at or below this value are
+      considered.
 
     ## Returns
-    - The number of L1 block, or `nil` if no L1-to-L2 messages are found.
+    - The highest message ID for a fully indexed and relayed L1-to-L2 message
+      within the safe block range, or `nil` if no such messages are found.
   """
-  @spec l1_block_of_earliest_discovered_message_to_l2() :: FullBlock.block_number() | nil
-  def l1_block_of_earliest_discovered_message_to_l2 do
+  @spec highest_safe_fully_indexed_message_to_l2(FullBlock.block_number()) :: non_neg_integer() | nil
+  def highest_safe_fully_indexed_message_to_l2(safe_block)
+      when is_integer(safe_block) and safe_block >= 0 do
     query =
       from(msg in Message,
-        select: msg.originating_transaction_block_number,
+        select: msg.message_id,
+        where:
+          msg.direction == :to_l2 and
+            not is_nil(msg.originating_transaction_block_number) and
+            msg.originating_transaction_block_number <= ^safe_block and
+            msg.status == :relayed,
+        order_by: [desc: msg.message_id],
+        limit: 1
+      )
+
+    query
+    |> Repo.one(timeout: :infinity)
+  end
+
+  @doc """
+    Retrieves the message ID and L1 block number of the earliest L1-to-L2 message that was discovered.
+
+    ## Returns
+    - A tuple `{message_id, block_number}` for the earliest discovered L1-to-L2 message,
+      or `nil` if no L1-to-L2 messages are found.
+  """
+  @spec earliest_discovered_message_to_l2() ::
+          {non_neg_integer(), FullBlock.block_number()} | nil
+  def earliest_discovered_message_to_l2 do
+    query =
+      from(msg in Message,
+        select: {msg.message_id, msg.originating_transaction_block_number},
         where: msg.direction == :to_l2 and not is_nil(msg.originating_transaction_block_number),
         order_by: [asc: msg.message_id],
         limit: 1
@@ -188,44 +226,44 @@ defmodule Explorer.Chain.Arbitrum.Reader.Indexer.Messages do
   end
 
   @doc """
-    Retrieves all L2-to-L1 messages with the specified status.
+    Retrieves all L2-to-L1 messages with one of the specified statuses.
 
     If `block_number` is not `nil`, only messages originating in rollup blocks with
     numbers not higher than the specified block are considered. Otherwise, all
     messages are considered.
 
     ## Parameters
-    - `status`: The status of the messages to retrieve, such as `:initiated`,
-      `:sent`, `:confirmed`, or `:relayed`.
+    - `statuses`: The list of the statuses of the messages to retrieve, with the
+      elements `:initiated`, `:sent`, `:confirmed`, or `:relayed`.
     - `block_number`: The number of a rollup block that limits the messages lookup,
       or `nil`.
 
     ## Returns
     - Instances of `Explorer.Chain.Arbitrum.Message` corresponding to the criteria,
-      or `[]` if no messages with the given status are found.
+      or `[]` if no messages with the given statuses are found.
   """
-  @spec l2_to_l1_messages(:confirmed | :initiated | :relayed | :sent, FullBlock.block_number() | nil) :: [
+  @spec l2_to_l1_messages([:confirmed | :initiated | :relayed | :sent], FullBlock.block_number() | nil) :: [
           Message.t()
         ]
-  def l2_to_l1_messages(status, block_number)
-      when status in [:initiated, :sent, :confirmed, :relayed] and
+  def l2_to_l1_messages(statuses, block_number)
+      when is_list(statuses) and
              is_integer(block_number) and
              block_number >= 0 do
     query =
       from(msg in Message,
         where:
           msg.direction == :from_l2 and msg.originating_transaction_block_number <= ^block_number and
-            msg.status == ^status,
+            msg.status in ^statuses,
         order_by: [desc: msg.message_id]
       )
 
     Repo.all(query)
   end
 
-  def l2_to_l1_messages(status, nil) when status in [:initiated, :sent, :confirmed, :relayed] do
+  def l2_to_l1_messages(statuses, nil) when is_list(statuses) do
     query =
       from(msg in Message,
-        where: msg.direction == :from_l2 and msg.status == ^status,
+        where: msg.direction == :from_l2 and msg.status in ^statuses,
         order_by: [desc: msg.message_id]
       )
 
@@ -305,6 +343,7 @@ defmodule Explorer.Chain.Arbitrum.Reader.Indexer.Messages do
     |> order_by(desc: :block_number, desc: :index)
     |> select([log], log)
     |> Repo.all()
+    |> Log.prepare_optimized_fields()
   end
 
   # Constructs a query to retrieve missed L2-to-L1 messages.
@@ -331,27 +370,29 @@ defmodule Explorer.Chain.Arbitrum.Reader.Indexer.Messages do
     # Otherwise, the join condition must be extended with
     # fragment("encode(l0.fourth_topic, 'hex') = LPAD(TO_HEX(a1.message_id::BIGINT), 64, '0')")
     base_condition =
-      dynamic([log, msg], log.transaction_hash == msg.originating_transaction_hash and msg.direction == :from_l2)
+      dynamic(
+        [_log, transaction, msg],
+        transaction.hash == msg.originating_transaction_hash and msg.direction == :from_l2
+      )
 
     join_condition =
       if is_nil(start_block) or is_nil(end_block) do
         base_condition
       else
         dynamic(
-          [_, msg],
+          [_, _, msg],
           ^base_condition and
             msg.originating_transaction_block_number >= ^start_block and
             msg.originating_transaction_block_number <= ^end_block
         )
       end
 
-    from(log in Log,
-      left_join: msg in Message,
-      on: ^join_condition,
-      where:
-        log.address_hash == ^arbsys_contract and log.first_topic == ^l2_to_l1_event and
-          is_nil(msg.originating_transaction_hash)
-    )
+    Log
+    |> Log.join_transaction_query()
+    |> Log.address_match_query(arbsys_contract)
+    |> join(:left, [_log], msg in Message, on: ^join_condition)
+    |> Log.filter_by_topic_query(:first_topic, l2_to_l1_event)
+    |> where([_log, _t, msg], is_nil(msg.originating_transaction_hash))
   end
 
   @doc """
@@ -369,5 +410,108 @@ defmodule Explorer.Chain.Arbitrum.Reader.Indexer.Messages do
       )
 
     Repo.all(query)
+  end
+
+  @doc """
+    Retrieves the message IDs of L1-to-L2 messages that have completion transactions
+    but are missing originating transaction information within a specified message ID range.
+
+    This function identifies messages where the completion transaction has been discovered
+    on L2 (indicated by the `:relayed` status), but the corresponding originating transaction
+    on L1 has not yet been indexed.
+
+    ## Parameters
+    - `start_message_id`: The starting message ID of the range (inclusive).
+    - `end_message_id`: The ending message ID of the range (inclusive).
+
+    ## Returns
+    - A list of message IDs for L1-to-L2 messages that have completion transactions
+      but lack originating transaction information, ordered by message ID in descending
+      order (highest to lowest).
+  """
+  @spec messages_to_l2_completed_but_originating_info_missed(non_neg_integer(), non_neg_integer()) :: [
+          non_neg_integer()
+        ]
+  def messages_to_l2_completed_but_originating_info_missed(start_message_id, end_message_id)
+      when is_integer(start_message_id) and start_message_id >= 0 and
+             is_integer(end_message_id) and end_message_id >= 0 and
+             start_message_id <= end_message_id do
+    query =
+      from(msg in Message,
+        where:
+          msg.direction == :to_l2 and
+            msg.message_id >= ^start_message_id and
+            msg.message_id <= ^end_message_id and
+            is_nil(msg.originating_transaction_block_number) and
+            msg.status == :relayed,
+        select: msg.message_id,
+        order_by: [desc: msg.message_id]
+      )
+
+    Repo.all(query, timeout: :infinity)
+  end
+
+  @doc """
+    Retrieves the message ID and L1 block number of the closest preceding L1-to-L2 message
+    that has originating transaction information.
+
+    This function finds the nearest message with a lower message ID that contains
+    an originating transaction block number.
+
+    ## Parameters
+    - `message_id`: The message ID to find the closest preceding message for.
+
+    ## Returns
+    - A tuple `{message_id, block_number}` for the closest preceding message with originating information,
+      or `nil` if no such message exists.
+  """
+  @spec l1_block_of_closest_preceding_message_to_l2(non_neg_integer()) ::
+          {non_neg_integer(), FullBlock.block_number()} | nil
+  def l1_block_of_closest_preceding_message_to_l2(message_id)
+      when is_integer(message_id) and message_id >= 0 do
+    query =
+      from(msg in Message,
+        where:
+          msg.direction == :to_l2 and
+            msg.message_id < ^message_id and
+            not is_nil(msg.originating_transaction_block_number),
+        select: {msg.message_id, msg.originating_transaction_block_number},
+        order_by: [desc: msg.message_id],
+        limit: 1
+      )
+
+    Repo.one(query, timeout: :infinity)
+  end
+
+  @doc """
+    Retrieves the message ID and L1 block number of the closest following L1-to-L2 message
+    that has originating transaction information.
+
+    This function finds the nearest message with a higher message ID that contains
+    an originating transaction block number.
+
+    ## Parameters
+    - `message_id`: The message ID to find the closest following message for.
+
+    ## Returns
+    - A tuple `{message_id, block_number}` for the closest following message with originating information,
+      or `nil` if no such message exists.
+  """
+  @spec l1_block_of_closest_following_message_to_l2(non_neg_integer()) ::
+          {non_neg_integer(), FullBlock.block_number()} | nil
+  def l1_block_of_closest_following_message_to_l2(message_id)
+      when is_integer(message_id) and message_id >= 0 do
+    query =
+      from(msg in Message,
+        where:
+          msg.direction == :to_l2 and
+            msg.message_id > ^message_id and
+            not is_nil(msg.originating_transaction_block_number),
+        select: {msg.message_id, msg.originating_transaction_block_number},
+        order_by: [asc: msg.message_id],
+        limit: 1
+      )
+
+    Repo.one(query, timeout: :infinity)
   end
 end

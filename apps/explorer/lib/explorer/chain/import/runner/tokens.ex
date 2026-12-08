@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Import.Runner.Tokens do
   @moduledoc """
   Bulk imports `t:Explorer.Chain.Token.t/0`.
@@ -35,15 +36,6 @@ defmodule Explorer.Chain.Import.Runner.Tokens do
       end)
       |> Enum.unzip()
 
-    token_query =
-      from(
-        token in Token,
-        where: token.contract_address_hash in ^hashes,
-        select: token.contract_address_hash,
-        order_by: token.contract_address_hash,
-        lock: "FOR NO KEY UPDATE"
-      )
-
     query =
       from(
         token in Token,
@@ -54,11 +46,11 @@ defmodule Explorer.Chain.Import.Runner.Tokens do
             ^deltas
           ),
         on: token.contract_address_hash == deltas.contract_address_hash,
-        where: token.contract_address_hash in subquery(token_query),
+        where: token.contract_address_hash in subquery(Token.lock_query(hashes)),
         where: not is_nil(token.holder_count),
         update: [
           set: [
-            holder_count: token.holder_count + deltas.delta,
+            holder_count: fragment("LEAST(GREATEST(? + ?, 0), 2147483647)", token.holder_count, deltas.delta),
             updated_at: ^updated_at
           ]
         ],
@@ -198,8 +190,8 @@ defmodule Explorer.Chain.Import.Runner.Tokens do
             cataloged: fragment("COALESCE(EXCLUDED.cataloged, ?)", token.cataloged),
             bridged: fragment("COALESCE(EXCLUDED.bridged, ?)", token.bridged),
             skip_metadata: fragment("COALESCE(EXCLUDED.skip_metadata, ?)", token.skip_metadata),
-            # `holder_count` and `transfer_count` are not updated as a pre-existing token means these counts are already initialized OR
-            #   need to be migrated with `priv/repo/migrations/scripts/update_new_tokens_holder_count_in_batches.sql.exs`
+            # `holder_count`, `transfer_count` and `counters_updated_at` are not updated: pre-existing tokens are maintained by
+            #   the incremental counters machinery (import-time holder deltas and the token counters consolidator)
             # Don't update `contract_address_hash` as it is the primary key and used for the conflict target
             inserted_at: fragment("LEAST(?, EXCLUDED.inserted_at)", token.inserted_at),
             updated_at: fragment("GREATEST(?, EXCLUDED.updated_at)", token.updated_at)
@@ -232,8 +224,8 @@ defmodule Explorer.Chain.Import.Runner.Tokens do
             type: fragment("COALESCE(EXCLUDED.type, ?)", token.type),
             cataloged: fragment("COALESCE(EXCLUDED.cataloged, ?)", token.cataloged),
             skip_metadata: fragment("COALESCE(EXCLUDED.skip_metadata, ?)", token.skip_metadata),
-            # `holder_count` is not updated as a pre-existing token means the `holder_count` is already initialized OR
-            #   need to be migrated with `priv/repo/migrations/scripts/update_new_tokens_holder_count_in_batches.sql.exs`
+            # `holder_count`, `transfer_count` and `counters_updated_at` are not updated: pre-existing tokens are maintained by
+            #   the incremental counters machinery (import-time holder deltas and the token counters consolidator)
             # Don't update `contract_address_hash` as it is the primary key and used for the conflict target
             inserted_at: fragment("LEAST(?, EXCLUDED.inserted_at)", token.inserted_at),
             updated_at: fragment("GREATEST(?, EXCLUDED.updated_at)", token.updated_at)
@@ -266,6 +258,7 @@ defmodule Explorer.Chain.Import.Runner.Tokens do
           circulating_market_cap:
             fragment("COALESCE(EXCLUDED.circulating_market_cap, ?)", token.circulating_market_cap),
           volume_24h: fragment("COALESCE(EXCLUDED.volume_24h, ?)", token.volume_24h),
+          circulating_supply: fragment("COALESCE(EXCLUDED.circulating_supply, ?)", token.circulating_supply),
           icon_url: fragment("COALESCE(?, EXCLUDED.icon_url)", token.icon_url),
           decimals: fragment("COALESCE(?, EXCLUDED.decimals)", token.decimals),
           inserted_at: fragment("LEAST(?, EXCLUDED.inserted_at)", token.inserted_at),
@@ -274,13 +267,14 @@ defmodule Explorer.Chain.Import.Runner.Tokens do
       ],
       where:
         fragment(
-          "(EXCLUDED.name, EXCLUDED.symbol, EXCLUDED.type, EXCLUDED.fiat_value, EXCLUDED.circulating_market_cap, EXCLUDED.volume_24h, EXCLUDED.icon_url, EXCLUDED.decimals) IS DISTINCT FROM (?, ?, ?, ?, ?, ?, ?, ?)",
+          "(EXCLUDED.name, EXCLUDED.symbol, EXCLUDED.type, EXCLUDED.fiat_value, EXCLUDED.circulating_market_cap, EXCLUDED.volume_24h, EXCLUDED.circulating_supply, EXCLUDED.icon_url, EXCLUDED.decimals) IS DISTINCT FROM (?, ?, ?, ?, ?, ?, ?, ?, ?)",
           token.name,
           token.symbol,
           token.type,
           token.fiat_value,
           token.circulating_market_cap,
           token.volume_24h,
+          token.circulating_supply,
           token.icon_url,
           token.decimals
         )
@@ -293,16 +287,88 @@ defmodule Explorer.Chain.Import.Runner.Tokens do
   This function provides the standard set of fields that require updates when
   processing market data operations.
 
+  `:total_supply` is deliberately excluded: it holds the raw on-chain
+  `totalSupply()` value maintained by the token total supply fetchers, not
+  market data.
+
   ## Returns
   - List of atoms representing the market data fields to update: `:name`,
-    `:symbol`, `:type`, `:fiat_value`, `:circulating_market_cap`, and
-    `:volume_24h`
+    `:symbol`, `:type`, `:fiat_value`, `:circulating_market_cap`,
+    `:volume_24h`, `:circulating_supply` and `:decimals`
   """
   @spec market_data_fields_to_update() :: [
-          :name | :symbol | :type | :fiat_value | :circulating_market_cap | :volume_24h | :decimals
+          :name
+          | :symbol
+          | :type
+          | :fiat_value
+          | :circulating_market_cap
+          | :volume_24h
+          | :circulating_supply
+          | :decimals
         ]
   def market_data_fields_to_update do
-    [:name, :symbol, :type, :fiat_value, :circulating_market_cap, :volume_24h, :decimals]
+    [
+      :name,
+      :symbol,
+      :type,
+      :fiat_value,
+      :circulating_market_cap,
+      :volume_24h,
+      :circulating_supply,
+      :decimals
+    ]
+  end
+
+  @doc """
+  Returns an Ecto query that defines the conflict resolution strategy when importing tokens from a token list
+  """
+  @spec token_list_on_conflict() :: Ecto.Query.t()
+  def token_list_on_conflict do
+    from(
+      token in Token,
+      update: [
+        set: [
+          name: fragment("COALESCE(?, EXCLUDED.name)", token.name),
+          symbol: fragment("COALESCE(?, EXCLUDED.symbol)", token.symbol),
+          decimals: fragment("COALESCE(?, EXCLUDED.decimals)", token.decimals),
+          icon_url:
+            fragment(
+              "CASE WHEN ? THEN ? ELSE COALESCE(EXCLUDED.icon_url, ?) END",
+              token.is_verified_via_admin_panel,
+              token.icon_url,
+              token.icon_url
+            ),
+          inserted_at: fragment("LEAST(?, EXCLUDED.inserted_at)", token.inserted_at),
+          updated_at: fragment("GREATEST(?, EXCLUDED.updated_at)", token.updated_at)
+        ]
+      ],
+      where:
+        fragment(
+          """
+          (COALESCE(?, EXCLUDED.name), COALESCE(?, EXCLUDED.symbol), COALESCE(?, EXCLUDED.decimals),
+           CASE WHEN ? THEN ? ELSE COALESCE(EXCLUDED.icon_url, ?) END)
+          IS DISTINCT FROM (?, ?, ?, ?)
+          """,
+          token.name,
+          token.symbol,
+          token.decimals,
+          token.is_verified_via_admin_panel,
+          token.icon_url,
+          token.icon_url,
+          token.name,
+          token.symbol,
+          token.decimals,
+          token.icon_url
+        )
+    )
+  end
+
+  @doc """
+  Returns a list of token fields that should be updated when importing from a token list.
+  """
+  @spec token_list_fields_to_update() :: [:name | :symbol | :decimals | :icon_url]
+  def token_list_fields_to_update do
+    [:name, :symbol, :decimals, :icon_url]
   end
 
   defp should_update?(_new_token, nil, _fields_to_replace), do: true

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Optimism.Interop.MessageFailed do
   @moduledoc """
     Fills op_interop_messages DB table with failed messages.
@@ -14,8 +15,6 @@ defmodule Indexer.Fetcher.Optimism.Interop.MessageFailed do
 
   use GenServer
   use Indexer.Fetcher
-
-  require Logger
 
   import EthereumJSONRPC, only: [fetch_blocks_by_range: 2, fetch_transaction_receipts: 2]
   import Explorer.Helper, only: [decode_data: 2]

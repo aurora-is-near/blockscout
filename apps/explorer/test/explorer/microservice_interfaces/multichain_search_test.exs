@@ -1,11 +1,12 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
   use ExUnit.Case
   use Explorer.DataCase
   import Mox
 
   alias Explorer.Chain.Cache.ChainId
-  alias Explorer.Chain.MultichainSearchDb.{MainExportQueue, TokenInfoExportQueue}
-  alias Explorer.Chain.{Token, Wei}
+  alias Explorer.Chain.MultichainSearchDb.{BalancesExportQueue, MainExportQueue, TokenInfoExportQueue}
+  alias Explorer.Chain.{Hash, Token, Wei}
   alias Explorer.MicroserviceInterfaces.MultichainSearch
   alias Explorer.{Repo, TestHelper}
   alias Plug.Conn
@@ -57,7 +58,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           200,
-          Jason.encode!(%{"status" => "ok"})
+          Utils.JSON.encode!(%{"status" => "ok"})
         )
       end)
 
@@ -105,7 +106,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           500,
-          Jason.encode!(%{"code" => 0, "message" => "Error"})
+          Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
         )
       end)
 
@@ -157,6 +158,58 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
              end)
     end
 
+    test "dedupes the same address passed with different coin balances and populates queues on error without crashing" do
+      bypass = Bypass.open()
+
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      Application.put_env(:explorer, MultichainSearch,
+        service_url: "http://localhost:#{bypass.port}",
+        api_key: "12345",
+        addresses_chunk_size: 7000
+      )
+
+      on_exit(fn ->
+        Application.put_env(:explorer, MultichainSearch, service_url: nil, api_key: nil, addresses_chunk_size: 7000)
+        Bypass.down(bypass)
+      end)
+
+      TestHelper.get_chain_id_mock()
+
+      Bypass.expect_once(bypass, "POST", "/api/v1/import:batch", fn conn ->
+        Conn.resp(
+          conn,
+          500,
+          Jason.encode!(%{"code" => 0, "message" => "Error"})
+        )
+      end)
+
+      assert Repo.aggregate(MainExportQueue, :count, :hash) == 0
+      assert Repo.aggregate(BalancesExportQueue, :count, :id) == 0
+
+      address = insert(:address, fetched_coin_balance: 100)
+      # the same address row read at a different moment, after the indexer updated its balance
+      stale_address = %{address | fetched_coin_balance: Wei.from(Decimal.new(50), :wei)}
+
+      params = %{
+        addresses: [address, stale_address],
+        blocks: [],
+        transactions: [],
+        address_current_token_balances: []
+      }
+
+      expected_address = address_export_data(address)
+
+      assert {:error,
+              %{
+                addresses: [^expected_address],
+                address_coin_balances: [%{address_hash: _, value: _}]
+              }} = MultichainSearch.batch_import(params)
+
+      assert Repo.aggregate(MainExportQueue, :count, :hash) == 1
+      assert Repo.aggregate(BalancesExportQueue, :count, :id) == 1
+    end
+
     test "returns {:error, data_to_retry} when at least one chunk is failed" do
       Application.put_env(:explorer, MultichainSearch,
         service_url: "http://localhost:1234",
@@ -190,7 +243,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
           {:ok,
            %Tesla.Env{
              status: 200,
-             body: Jason.encode!(%{"status" => "ok"})
+             body: Utils.JSON.encode!(%{"status" => "ok"})
            }}
         end
       )
@@ -202,7 +255,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
           {:ok,
            %Tesla.Env{
              status: 500,
-             body: Jason.encode!(%{"code" => 0, "message" => "Error"})
+             body: Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
            }}
         end
       )
@@ -244,7 +297,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           500,
-          Jason.encode!(%{"code" => 0, "message" => "Error"})
+          Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
         )
       end)
 
@@ -289,7 +342,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           500,
-          Jason.encode!(%{"code" => 0, "message" => "Error"})
+          Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
         )
       end)
 
@@ -352,7 +405,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           200,
-          Jason.encode!(%{"status" => "ok"})
+          Utils.JSON.encode!(%{"status" => "ok"})
         )
       end)
 
@@ -394,7 +447,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           500,
-          Jason.encode!(%{"code" => 0, "message" => "Error"})
+          Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
         )
       end)
 
@@ -451,7 +504,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           500,
-          Jason.encode!(%{"code" => 0, "message" => "Error"})
+          Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
         )
       end)
 
@@ -516,7 +569,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
           {:ok,
            %Tesla.Env{
              status: 200,
-             body: Jason.encode!(%{"status" => "ok"})
+             body: Utils.JSON.encode!(%{"status" => "ok"})
            }}
         end
       )
@@ -528,7 +581,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
           {:ok,
            %Tesla.Env{
              status: 500,
-             body: Jason.encode!(%{"code" => 0, "message" => "Error"})
+             body: Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
            }}
         end
       )
@@ -560,7 +613,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           500,
-          Jason.encode!(%{"code" => 0, "message" => "Error"})
+          Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
         )
       end)
 
@@ -601,7 +654,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
         Conn.resp(
           conn,
           500,
-          Jason.encode!(%{"code" => 0, "message" => "Error"})
+          Utils.JSON.encode!(%{"code" => 0, "message" => "Error"})
         )
       end)
 
@@ -667,13 +720,13 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
   describe "token_info_http_item_to_queue_item/1" do
     test "returns correct map to add to queue" do
       address_hash_string = "0x000102030405060708090a0b0c0d0e0f10111213"
-      address_hash_binary = Base.decode16!("000102030405060708090a0b0c0d0e0f10111213", case: :mixed)
+      {:ok, address_hash} = Hash.Address.cast(address_hash_string)
 
       assert MultichainSearch.token_info_http_item_to_queue_item(%{
                address_hash: address_hash_string,
                metadata: %{token_type: "ERC-20", name: "TestToken", symbol: "TEST", decimals: 18, total_supply: "1000"}
              }) == %{
-               address_hash: address_hash_binary,
+               address_hash: address_hash,
                data_type: :metadata,
                data: %{token_type: "ERC-20", name: "TestToken", symbol: "TEST", decimals: 18, total_supply: "1000"}
              }
@@ -682,7 +735,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
                address_hash: address_hash_string,
                metadata: %{token_type: "ERC-20"}
              }) == %{
-               address_hash: address_hash_binary,
+               address_hash: address_hash,
                data_type: :metadata,
                data: %{token_type: "ERC-20"}
              }
@@ -691,7 +744,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
                address_hash: address_hash_string,
                metadata: %{total_supply: "1000"}
              }) == %{
-               address_hash: address_hash_binary,
+               address_hash: address_hash,
                data_type: :total_supply,
                data: %{total_supply: "1000"}
              }
@@ -700,7 +753,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
                address_hash: address_hash_string,
                counters: %{holders_count: "123", transfers_count: "456"}
              }) == %{
-               address_hash: address_hash_binary,
+               address_hash: address_hash,
                data_type: :counters,
                data: %{holders_count: "123", transfers_count: "456"}
              }
@@ -709,7 +762,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
                address_hash: address_hash_string,
                price_data: %{fiat_value: "123.456", circulating_market_cap: "1000.0001"}
              }) == %{
-               address_hash: address_hash_binary,
+               address_hash: address_hash,
                data_type: :market_data,
                data: %{fiat_value: "123.456", circulating_market_cap: "1000.0001"}
              }
@@ -818,6 +871,98 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
                %{}
              ) == %{
                token_type: "ERC-1155"
+             }
+    end
+
+    test "adds ERC-8056 multiplier fields taken from the fetched metadata" do
+      enable_multichain_search()
+
+      # the token row still says ERC-20: the fetched metadata is what found the ERC-8056 interface
+      assert MultichainSearch.prepare_token_metadata_for_queue(
+               %Token{type: "ERC-20", name: "Scaled", symbol: "SCL"},
+               %{
+                 type: "ERC-8056",
+                 name: "Scaled",
+                 symbol: "SCL",
+                 decimals: 18,
+                 ui_multiplier: 1_000_000_000_000_000_000,
+                 new_ui_multiplier: 2_000_000_000_000_000_000,
+                 ui_multiplier_effective_at: ~U[2026-09-01 00:00:00.000000Z]
+               }
+             ) == %{
+               token_type: "ERC-8056",
+               name: "Scaled",
+               symbol: "SCL",
+               decimals: 18,
+               ui_multiplier: "1000000000000000000",
+               new_ui_multiplier: "2000000000000000000",
+               ui_multiplier_effective_at: "2026-09-01T00:00:00Z"
+             }
+    end
+
+    test "falls back to the multiplier stored in the token row and omits the missing fields" do
+      enable_multichain_search()
+
+      assert MultichainSearch.prepare_token_metadata_for_queue(
+               %Token{type: "ERC-8056", ui_multiplier: Decimal.new("1000000000000000000")},
+               %{name: "Scaled"}
+             ) == %{
+               token_type: "ERC-8056",
+               name: "Scaled",
+               ui_multiplier: "1000000000000000000"
+             }
+    end
+
+    test "does not add multiplier fields to tokens of other types" do
+      enable_multichain_search()
+
+      assert MultichainSearch.prepare_token_metadata_for_queue(
+               %Token{type: "ERC-20", ui_multiplier: Decimal.new("1000000000000000000")},
+               %{name: "Plain", ui_multiplier: 1_000_000_000_000_000_000}
+             ) == %{
+               token_type: "ERC-20",
+               name: "Plain"
+             }
+    end
+  end
+
+  describe "prepare_token_metadata_for_queue/1" do
+    test "returns an empty map when the service is disabled" do
+      assert MultichainSearch.prepare_token_metadata_for_queue(%Token{type: "ERC-8056", name: "Scaled"}) == %{}
+    end
+
+    test "takes the whole metadata from the token row" do
+      enable_multichain_search()
+
+      assert MultichainSearch.prepare_token_metadata_for_queue(%Token{
+               type: "ERC-8056",
+               name: "Scaled",
+               symbol: "SCL",
+               decimals: Decimal.new(18),
+               total_supply: Decimal.new("1000000000000000000000"),
+               icon_url: "http://localhost:1235/test.png",
+               ui_multiplier: Decimal.new("1000000000000000000"),
+               new_ui_multiplier: Decimal.new("2000000000000000000"),
+               ui_multiplier_effective_at: ~U[2026-09-01 00:00:00.000000Z]
+             }) == %{
+               token_type: "ERC-8056",
+               name: "Scaled",
+               symbol: "SCL",
+               decimals: 18,
+               total_supply: "1000000000000000000000",
+               icon_url: "http://localhost:1235/test.png",
+               ui_multiplier: "1000000000000000000",
+               new_ui_multiplier: "2000000000000000000",
+               ui_multiplier_effective_at: "2026-09-01T00:00:00Z"
+             }
+    end
+
+    test "omits the fields the token row lacks" do
+      enable_multichain_search()
+
+      assert MultichainSearch.prepare_token_metadata_for_queue(%Token{type: "ERC-20", symbol: "PLN"}) == %{
+               token_type: "ERC-20",
+               symbol: "PLN"
              }
     end
   end
@@ -940,8 +1085,9 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
                :ok
 
       [record] = Repo.all(TokenInfoExportQueue)
+      {:ok, address_hash} = Hash.Address.cast(address_hash_binary)
 
-      assert record.address_hash == address_hash_binary && record.data_type == :total_supply &&
+      assert record.address_hash == address_hash && record.data_type == :total_supply &&
                record.data == %{"total_supply" => "123"}
     end
 
@@ -972,15 +1118,19 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
       assert MultichainSearch.send_token_info_to_queue(entries, :total_supply) == :ok
 
       records = Repo.all(TokenInfoExportQueue)
+      {:ok, address1_hash} = Hash.Address.cast(address1_hash_binary)
+      {:ok, address2_hash} = Hash.Address.cast(address2_hash_binary)
+      {:ok, address3_hash} = Hash.Address.cast(address3_hash_binary)
+      {:ok, address4_hash} = Hash.Address.cast(address4_hash_binary)
 
       assert Enum.all?(records, fn record ->
-               (record.address_hash == address1_hash_binary && record.data_type == :total_supply &&
+               (record.address_hash == address1_hash && record.data_type == :total_supply &&
                   record.data == %{"total_supply" => "123"}) ||
-                 (record.address_hash == address2_hash_binary && record.data_type == :total_supply &&
+                 (record.address_hash == address2_hash && record.data_type == :total_supply &&
                     record.data == %{"total_supply" => "124"}) ||
-                 (record.address_hash == address3_hash_binary && record.data_type == :total_supply &&
+                 (record.address_hash == address3_hash && record.data_type == :total_supply &&
                     record.data == %{"total_supply" => "125"}) ||
-                 (record.address_hash == address4_hash_binary && record.data_type == :total_supply &&
+                 (record.address_hash == address4_hash && record.data_type == :total_supply &&
                     record.data == %{"total_supply" => "126"})
              end)
     end
@@ -1004,8 +1154,9 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
                :ok
 
       [record] = Repo.all(TokenInfoExportQueue)
+      {:ok, address_hash} = Hash.Address.cast(address_hash_binary)
 
-      assert record.address_hash == address_hash_binary && record.data_type == :total_supply &&
+      assert record.address_hash == address_hash && record.data_type == :total_supply &&
                record.data == %{"total_supply" => "123"}
 
       assert MultichainSearch.send_token_info_to_queue(%{address_hash_binary => %{total_supply: "124"}}, :total_supply) ==
@@ -1013,7 +1164,7 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
 
       [record_new] = Repo.all(TokenInfoExportQueue)
 
-      assert record_new.address_hash == address_hash_binary && record_new.data_type == :total_supply &&
+      assert record_new.address_hash == address_hash && record_new.data_type == :total_supply &&
                record_new.data == %{"total_supply" => "124"} &&
                DateTime.compare(record_new.updated_at, record.updated_at) == :gt
     end
@@ -1080,8 +1231,8 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
 
       assert chunk[:block_ranges] == [
                %{
-                 max_block_number: to_string(max(block_1.number, block_2.number)),
-                 min_block_number: to_string(min(block_1.number, block_2.number))
+                 max_block_number: to_string(Enum.max([block_1.number, block_2.number])),
+                 min_block_number: to_string(Enum.min([block_1.number, block_2.number]))
                }
              ]
 
@@ -1147,8 +1298,8 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
 
       assert chunk[:block_ranges] == [
                %{
-                 max_block_number: to_string(max(block_1.number, block_2.number)),
-                 min_block_number: to_string(min(block_1.number, block_2.number))
+                 max_block_number: to_string(Enum.max([block_1.number, block_2.number])),
+                 min_block_number: to_string(Enum.min([block_1.number, block_2.number]))
                }
              ]
 
@@ -1226,8 +1377,8 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
 
       assert first_chunk[:block_ranges] == [
                %{
-                 max_block_number: to_string(max(block_1.number, block_2.number)),
-                 min_block_number: to_string(min(block_1.number, block_2.number))
+                 max_block_number: to_string(Enum.max([block_1.number, block_2.number])),
+                 min_block_number: to_string(Enum.min([block_1.number, block_2.number]))
                }
              ]
 
@@ -1363,5 +1514,17 @@ defmodule Explorer.MicroserviceInterfaces.MultichainSearchTest do
       contract_name: nil,
       is_verified_contract: false
     }
+  end
+
+  defp enable_multichain_search do
+    initial = Application.get_env(:explorer, MultichainSearch) || []
+
+    Application.put_env(
+      :explorer,
+      MultichainSearch,
+      Keyword.merge(initial, service_url: "http://localhost:1234", api_key: "12345", token_info_chunk_size: 1000)
+    )
+
+    on_exit(fn -> Application.put_env(:explorer, MultichainSearch, initial) end)
   end
 end

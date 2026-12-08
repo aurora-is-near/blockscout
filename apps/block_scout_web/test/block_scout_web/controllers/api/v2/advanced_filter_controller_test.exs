@@ -1,8 +1,10 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
   use BlockScoutWeb.ConnCase
 
+  alias Explorer.Chain.Cache.BackgroundMigrations
   alias Explorer.Chain.SmartContract
-  alias Explorer.Chain.{AdvancedFilter, Data, Hash}
+  alias Explorer.Chain.{Address, AdvancedFilter, Data, Hash}
   alias Explorer.{Factory, TestHelper}
 
   describe "/advanced_filters" do
@@ -18,7 +20,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       request =
         conn
         |> put_req_cookie("show_scam_tokens", "true")
-        |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155"})
+        |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155,ERC-7984"})
 
       response = json_response(request, 200)
 
@@ -26,7 +28,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
       assert response ==
                conn
-               |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155"})
+               |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155,ERC-7984"})
                |> json_response(200)
     end
 
@@ -43,16 +45,82 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       request =
         conn
         |> put_req_cookie("show_scam_tokens", "true")
-        |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155"})
+        |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155,ERC-7984"})
 
       response = json_response(request, 200)
 
       assert List.first(response["items"])["token"]["reputation"] == "scam"
 
-      request = conn |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155"})
+      request =
+        conn |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155,ERC-7984"})
+
       response = json_response(request, 200)
 
       assert response["items"] == []
+    end
+
+    test "get token-transfers of a scam token named in token_contract_address_hashes_to_include while scam tokens are hidden",
+         %{conn: conn} do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      transaction = insert(:transaction) |> with_block()
+
+      scam_tt = insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: 0)
+      insert(:scam_badge_to_address, address_hash: scam_tt.token_contract_address_hash)
+
+      other_tt = insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: 1)
+
+      request =
+        get(conn, "/api/v2/advanced-filters", %{
+          "token_contract_address_hashes_to_include" => to_string(scam_tt.token_contract_address_hash)
+        })
+
+      response = json_response(request, 200)
+
+      assert [item] = response["items"]
+      assert item["token"]["address_hash"] == Address.checksum(scam_tt.token_contract_address_hash)
+      assert item["token"]["reputation"] == "scam"
+
+      request =
+        get(conn, "/api/v2/advanced-filters", %{
+          "token_contract_address_hashes_to_include" => to_string(other_tt.token_contract_address_hash)
+        })
+
+      response = json_response(request, 200)
+
+      assert [item] = response["items"]
+      assert item["token"]["address_hash"] == Address.checksum(other_tt.token_contract_address_hash)
+    end
+
+    test "hide scam token-transfers when the include list is cancelled out by the exclude list", %{conn: conn} do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      transaction = insert(:transaction) |> with_block()
+
+      scam_tt = insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: 0)
+      insert(:scam_badge_to_address, address_hash: scam_tt.token_contract_address_hash)
+
+      other_tt = insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: 1)
+
+      scam_token_hash = to_string(scam_tt.token_contract_address_hash)
+
+      for include <- [scam_token_hash, "#{scam_token_hash},#{scam_token_hash}"] do
+        request =
+          get(conn, "/api/v2/advanced-filters", %{
+            "token_contract_address_hashes_to_include" => include,
+            "token_contract_address_hashes_to_exclude" => scam_token_hash,
+            "transaction_types" => "ERC-20"
+          })
+
+        response = json_response(request, 200)
+
+        assert [item] = response["items"]
+        assert item["token"]["address_hash"] == Address.checksum(other_tt.token_contract_address_hash)
+      end
     end
 
     test "get token-transfers with ok reputation with hide_scam_addresses=false", %{conn: conn} do
@@ -64,7 +132,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
       insert(:token_transfer, transaction: transaction)
 
-      request = conn |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155"})
+      request =
+        conn |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155,ERC-7984"})
+
       response = json_response(request, 200)
 
       assert List.first(response["items"])["token"]["reputation"] == "ok"
@@ -79,7 +149,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       tt = insert(:token_transfer, transaction: transaction)
       insert(:scam_badge_to_address, address_hash: tt.token_contract_address_hash)
 
-      request = conn |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155"})
+      request =
+        conn |> get("/api/v2/advanced-filters", %{"transaction_types" => "ERC-20,ERC-404,ERC-721,ERC-1155,ERC-7984"})
+
       response = json_response(request, 200)
 
       assert List.first(response["items"])["token"]["reputation"] == "ok"
@@ -92,6 +164,40 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert response["next_page_params"] == nil
     end
 
+    # Regression: keyset cursor params accept the literal string "null" in addition
+    # to an empty string, signalling that the previous-page item was not of the
+    # corresponding kind (internal transaction / token transfer / batch item).
+    # Locks in the second branch of `General.IntegerStringOrEmptyOrNullLiteral`.
+    test "accepts the literal \"null\" in keyset cursor params", %{conn: conn} do
+      cursor_params = %{
+        "block_number" => "0",
+        "transaction_index" => "0",
+        "internal_transaction_index" => "null",
+        "token_transfer_index" => "null",
+        "token_transfer_batch_index" => "null"
+      }
+
+      request = get(conn, "/api/v2/advanced-filters", cursor_params)
+      assert json_response(request, 200)
+    end
+
+    test "items_count sets the page size", %{conn: conn} do
+      insert_list(3, :transaction) |> with_block()
+
+      request = get(conn, "/api/v2/advanced-filters", %{"items_count" => "2"})
+      assert response = json_response(request, 200)
+      assert Enum.count(response["items"]) == 2
+      refute is_nil(response["next_page_params"])
+      refute Map.has_key?(response["next_page_params"], "items_count")
+
+      request_2nd_page =
+        get(conn, "/api/v2/advanced-filters", Map.put(response["next_page_params"], "items_count", "2"))
+
+      assert response_2nd_page = json_response(request_2nd_page, 200)
+      assert Enum.count(response_2nd_page["items"]) == 1
+      assert response_2nd_page["next_page_params"] == nil
+    end
+
     test "get and paginate advanced filter (transactions split between pages)", %{conn: conn} do
       first_transaction = :transaction |> insert() |> with_block()
       insert_list(3, :token_transfer, transaction: first_transaction)
@@ -99,9 +205,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       for i <- 1..3 do
         insert(:internal_transaction,
           transaction: first_transaction,
-          block_hash: first_transaction.block_hash,
-          index: i,
-          block_index: i
+          block_number: first_transaction.block_number,
+          transaction_index: first_transaction.index,
+          index: i
         )
       end
 
@@ -122,9 +228,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       for i <- 1..3 do
         insert(:internal_transaction,
           transaction: first_transaction,
-          block_hash: first_transaction.block_hash,
-          index: i,
-          block_index: i
+          block_number: first_transaction.block_number,
+          transaction_index: first_transaction.index,
+          index: i
         )
       end
 
@@ -146,9 +252,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       for i <- 1..3 do
         insert(:internal_transaction,
           transaction: first_transaction,
-          block_hash: first_transaction.block_hash,
-          index: i,
-          block_index: i
+          block_number: first_transaction.block_number,
+          transaction_index: first_transaction.index,
+          index: i
         )
       end
 
@@ -177,9 +283,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       for i <- 1..3 do
         insert(:internal_transaction,
           transaction: first_transaction,
-          block_hash: first_transaction.block_hash,
-          index: i,
-          block_index: i
+          block_number: first_transaction.block_number,
+          transaction_index: first_transaction.index,
+          index: i
         )
       end
 
@@ -188,9 +294,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       for i <- 1..50 do
         insert(:internal_transaction,
           transaction: second_transaction,
-          block_hash: second_transaction.block_hash,
-          index: i,
-          block_index: i
+          block_number: second_transaction.block_number,
+          transaction_index: second_transaction.index,
+          index: i
         )
       end
 
@@ -207,7 +313,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
       transaction = insert(:transaction) |> with_block()
 
-      for token_type <- ~w(ERC-20 ERC-404 ERC-721 ERC-1155),
+      for token_type <- ~w(ERC-20 ERC-404 ERC-721 ERC-1155 ERC-7984),
           token = insert(:token, type: token_type),
           _ <- 0..4 do
         insert(:token_transfer,
@@ -224,14 +330,14 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       for i <- 1..30 do
         insert(:internal_transaction,
           transaction: transaction,
-          block_hash: transaction.block_hash,
-          index: i,
-          block_index: i
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
+          index: i
         )
       end
 
       for transaction_type_filter_string <-
-            ~w(COIN_TRANSFER COIN_TRANSFER,ERC-404 ERC-721,ERC-1155 ERC-20,COIN_TRANSFER,ERC-1155) do
+            ~w(COIN_TRANSFER COIN_TRANSFER,ERC-404 ERC-721,ERC-1155 ERC-20,COIN_TRANSFER,ERC-1155 ERC-7984) do
         transaction_type_filter = transaction_type_filter_string |> String.split(",")
         request = get(conn, "/api/v2/advanced-filters", %{"transaction_types" => transaction_type_filter_string})
         assert response = json_response(request, 200)
@@ -269,9 +375,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         insert(:internal_transaction,
           transaction: transaction,
           value: value,
-          block_hash: transaction.block_hash,
-          index: i,
-          block_index: i
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
+          index: i
         )
       end
 
@@ -314,9 +420,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
           insert(:internal_transaction,
             transaction: transaction,
-            block_hash: transaction.block_hash,
-            index: i,
-            block_index: i
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i
           )
         else
           transaction =
@@ -326,9 +432,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
             transaction: transaction,
             to_address_hash: contract_address.hash,
             to_address: contract_address,
-            block_hash: transaction.block_hash,
-            index: i,
-            block_index: i
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i
           )
         end
       end
@@ -369,15 +475,14 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         if i < 20 do
           transaction = insert(:transaction) |> with_block()
 
-          insert(:internal_transaction,
+          insert(:internal_transaction_create,
             transaction: transaction,
-            block_hash: transaction.block_hash,
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
             created_contract_address: address,
-            created_contract_address_hash: address.hash,
             to_address_hash: nil,
             to_address: nil,
-            index: i,
-            block_index: i
+            index: i
           )
         else
           transaction =
@@ -391,9 +496,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
           insert(:internal_transaction,
             transaction: transaction,
-            block_hash: transaction.block_hash,
-            index: i,
-            block_index: i
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i
           )
         end
       end
@@ -402,7 +507,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert response = json_response(request, 200)
 
       assert Enum.all?(response["items"], fn item ->
-               is_nil(item["to"]) and not is_nil(item["created_contract"])
+               not is_nil(item["created_contract"])
              end)
 
       request_2nd_page =
@@ -417,7 +522,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert Enum.count(response_2nd_page["items"]) == 12
 
       assert Enum.all?(response_2nd_page["items"], fn item ->
-               is_nil(item["to"]) and not is_nil(item["created_contract"])
+               not is_nil(item["created_contract"])
              end)
 
       check_paginated_response(
@@ -476,9 +581,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
           transaction: transaction,
           to_address_hash: contract_address.hash,
           to_address: contract_address,
-          block_hash: transaction.block_hash,
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
           index: i,
-          block_index: i,
           input: method1
         )
       end
@@ -488,9 +593,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
           transaction: transaction,
           to_address_hash: contract_address.hash,
           to_address: contract_address,
-          block_hash: transaction.block_hash,
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
           index: i,
-          block_index: i,
           input: method2
         )
       end
@@ -536,6 +641,79 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert Enum.count(response["items"]) == 21
     end
 
+    test "filter by methods_names alone", %{conn: conn} do
+      contract_address = insert(:contract_address)
+      transfer_selector = "0xa9059cbb"
+      mint_selector = "0xa0712d68"
+      {:ok, transfer_input} = Data.cast(transfer_selector <> "ab0ba0")
+      {:ok, mint_input} = Data.cast(mint_selector <> "ab0ba0")
+
+      3
+      |> insert_list(:transaction,
+        to_address: contract_address,
+        to_address_hash: contract_address.hash,
+        input: transfer_input
+      )
+      |> with_block()
+
+      5
+      |> insert_list(:transaction,
+        to_address: contract_address,
+        to_address_hash: contract_address.hash,
+        input: mint_input
+      )
+      |> with_block()
+
+      request = get(conn, "/api/v2/advanced-filters", %{"methods_names" => "transfer"})
+      assert response = json_response(request, 200)
+
+      assert Enum.count(response["items"]) == 3
+
+      assert Enum.all?(response["items"], fn item ->
+               String.slice(item["method"], 0..9) == transfer_selector
+             end)
+    end
+
+    test "filter by methods_names merges with methods param", %{conn: conn} do
+      contract_address = insert(:contract_address)
+      transfer_selector = "0xa9059cbb"
+      mint_selector = "0xa0712d68"
+      {:ok, transfer_input} = Data.cast(transfer_selector <> "ab0ba0")
+      {:ok, mint_input} = Data.cast(mint_selector <> "ab0ba0")
+
+      3
+      |> insert_list(:transaction,
+        to_address: contract_address,
+        to_address_hash: contract_address.hash,
+        input: transfer_input
+      )
+      |> with_block()
+
+      5
+      |> insert_list(:transaction,
+        to_address: contract_address,
+        to_address_hash: contract_address.hash,
+        input: mint_input
+      )
+      |> with_block()
+
+      2 |> insert_list(:transaction) |> with_block()
+
+      request =
+        get(conn, "/api/v2/advanced-filters", %{
+          "methods_names" => "transfer",
+          "methods" => mint_selector
+        })
+
+      assert response = json_response(request, 200)
+
+      assert Enum.count(response["items"]) == 8
+
+      assert Enum.all?(response["items"], fn item ->
+               String.slice(item["method"], 0..9) in [transfer_selector, mint_selector]
+             end)
+    end
+
     test "filter by age", %{conn: conn} do
       [_, transaction_a, _, transaction_b, _] =
         for i <- 0..4 do
@@ -543,9 +721,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
           insert(:internal_transaction,
             transaction: tx,
+            transaction_index: tx.index,
             index: i + 1,
-            block_index: i + 1,
-            block_hash: tx.block_hash,
+            block_number: tx.block_number,
             block: tx.block
           )
 
@@ -571,6 +749,71 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert Enum.count(response["items"]) == 9
     end
 
+    test "accepts age preset alongside age_from and age_to", %{conn: conn} do
+      transaction = :transaction |> insert() |> with_block(status: :ok)
+
+      request =
+        get(conn, "/api/v2/advanced-filters", %{
+          "age" => "1h",
+          "age_from" => transaction.block.timestamp |> DateTime.add(-1, :hour) |> DateTime.to_iso8601(),
+          "age_to" => DateTime.to_iso8601(transaction.block.timestamp)
+        })
+
+      assert %{"items" => [_]} = json_response(request, 200)
+    end
+
+    test "excludes token transfers from non-consensus blocks (denormalization finished)", %{conn: conn} do
+      set_denormalization_finished(tt: true, transactions: true)
+
+      assert_only_consensus_token_transfers_returned(conn)
+    end
+
+    test "excludes token transfers from non-consensus blocks (denormalization not finished)", %{conn: conn} do
+      set_denormalization_finished(tt: false, transactions: false)
+
+      assert_only_consensus_token_transfers_returned(conn)
+    end
+
+    test "filters token transfers by block timestamp when only transactions denormalization is not finished",
+         %{conn: conn} do
+      set_denormalization_finished(tt: true, transactions: false)
+
+      [before_window, within_window] =
+        for timestamp <- [~U[2024-01-01 00:00:00.000000Z], ~U[2024-01-03 00:00:00.000000Z]] do
+          block = insert(:block, consensus: false, timestamp: timestamp)
+
+          transaction =
+            insert(:transaction,
+              block_hash: block.hash,
+              block_number: block.number,
+              block_timestamp: block.timestamp,
+              block_consensus: false,
+              index: 0,
+              cumulative_gas_used: 21_000,
+              gas_used: 21_000,
+              status: :ok
+            )
+
+          insert(:token_transfer,
+            transaction: transaction,
+            block: block,
+            block_number: block.number,
+            block_consensus: true
+          )
+        end
+
+      request =
+        get(conn, "/api/v2/advanced-filters", %{
+          "age_from" => DateTime.to_iso8601(~U[2024-01-02 00:00:00.000000Z]),
+          "transaction_types" => "ERC-20"
+        })
+
+      assert response = json_response(request, 200)
+
+      assert Enum.map(response["items"], & &1["block_number"]) == [within_window.block_number]
+      refute before_window.block_number in Enum.map(response["items"], & &1["block_number"])
+    end
+
     test "filter by from address include", %{conn: conn} do
       address = insert(:address)
 
@@ -584,9 +827,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
             transaction: transaction,
             from_address_hash: address.hash,
             from_address: address,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer,
@@ -599,9 +842,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         else
           insert(:internal_transaction,
             transaction: transaction,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: i)
@@ -628,9 +871,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
             transaction: transaction,
             from_address_hash: address.hash,
             from_address: address,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer,
@@ -643,9 +886,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         else
           insert(:internal_transaction,
             transaction: transaction,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: i)
@@ -678,9 +921,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
             transaction: transaction,
             from_address_hash: address_to_include.hash,
             from_address: address_to_include,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer,
@@ -693,9 +936,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         else
           insert(:internal_transaction,
             transaction: transaction,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: i)
@@ -726,9 +969,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
             transaction: transaction,
             to_address_hash: address.hash,
             to_address: address,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer,
@@ -741,9 +984,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         else
           insert(:internal_transaction,
             transaction: transaction,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: i)
@@ -770,9 +1013,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
             transaction: transaction,
             to_address_hash: address.hash,
             to_address: address,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer,
@@ -785,9 +1028,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         else
           insert(:internal_transaction,
             transaction: transaction,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: i)
@@ -820,9 +1063,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
             transaction: transaction,
             to_address_hash: address_to_include.hash,
             to_address: address_to_include,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer,
@@ -835,9 +1078,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         else
           insert(:internal_transaction,
             transaction: transaction,
-            block_hash: transaction.block_hash,
-            index: i + 1,
-            block_index: i + 1
+            block_number: transaction.block_number,
+            transaction_index: transaction.index,
+            index: i + 1
           )
 
           insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: i)
@@ -870,9 +1113,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
               transaction: transaction,
               from_address_hash: from_address.hash,
               from_address: from_address,
-              block_hash: transaction.block_hash,
-              index: i + 1,
-              block_index: i + 1
+              block_number: transaction.block_number,
+              transaction_index: transaction.index,
+              index: i + 1
             )
 
             insert(:token_transfer,
@@ -890,9 +1133,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
               transaction: transaction,
               to_address_hash: to_address.hash,
               to_address: to_address,
-              block_hash: transaction.block_hash,
-              index: i + 1,
-              block_index: i + 1
+              block_number: transaction.block_number,
+              transaction_index: transaction.index,
+              index: i + 1
             )
 
             insert(:token_transfer,
@@ -919,9 +1162,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
               to_address: to_address,
               from_address_hash: from_address.hash,
               from_address: from_address,
-              block_hash: transaction.block_hash,
-              index: i + 1,
-              block_index: i + 1
+              block_number: transaction.block_number,
+              transaction_index: transaction.index,
+              index: i + 1
             )
 
             insert(:token_transfer,
@@ -937,9 +1180,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
           true ->
             insert(:internal_transaction,
               transaction: transaction,
-              block_hash: transaction.block_hash,
-              index: i + 1,
-              block_index: i + 1
+              block_number: transaction.block_number,
+              transaction_index: transaction.index,
+              index: i + 1
             )
 
             insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: i)
@@ -974,9 +1217,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
       insert(:internal_transaction,
         transaction: transaction,
-        block_hash: transaction.block_hash,
+        block_number: transaction.block_number,
+        transaction_index: transaction.index,
         index: 51,
-        block_index: 51,
         from_address: from_address,
         from_address_hash: from_address.hash,
         to_address: to_address,
@@ -999,9 +1242,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
         insert(:internal_transaction,
           transaction: transaction,
-          block_hash: transaction.block_hash,
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
           index: i + 1,
-          block_index: i + 1,
           from_address: from_address,
           from_address_hash: from_address.hash
         )
@@ -1018,9 +1261,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
         insert(:internal_transaction,
           transaction: transaction,
-          block_hash: transaction.block_hash,
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
           index: i + 1,
-          block_index: i + 1,
           to_address: to_address,
           to_address_hash: to_address.hash
         )
@@ -1061,9 +1304,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
               transaction: transaction,
               from_address_hash: from_address.hash,
               from_address: from_address,
-              block_hash: transaction.block_hash,
-              index: i + 1,
-              block_index: i + 1
+              block_number: transaction.block_number,
+              transaction_index: transaction.index,
+              index: i + 1
             )
 
             insert(:token_transfer,
@@ -1081,9 +1324,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
               transaction: transaction,
               to_address_hash: to_address.hash,
               to_address: to_address,
-              block_hash: transaction.block_hash,
-              index: i + 1,
-              block_index: i + 1
+              block_number: transaction.block_number,
+              transaction_index: transaction.index,
+              index: i + 1
             )
 
             insert(:token_transfer,
@@ -1110,9 +1353,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
               to_address: to_address,
               from_address_hash: from_address.hash,
               from_address: from_address,
-              block_hash: transaction.block_hash,
-              index: i + 1,
-              block_index: i + 1
+              block_number: transaction.block_number,
+              transaction_index: transaction.index,
+              index: i + 1
             )
 
             insert(:token_transfer,
@@ -1128,9 +1371,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
           true ->
             insert(:internal_transaction,
               transaction: transaction,
-              block_hash: transaction.block_hash,
-              index: i + 1,
-              block_index: i + 1
+              block_number: transaction.block_number,
+              transaction_index: transaction.index,
+              index: i + 1
             )
 
             insert(:token_transfer, transaction: transaction, block_number: transaction.block_number, log_index: i)
@@ -1154,9 +1397,9 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
         insert(:internal_transaction,
           transaction: transaction,
-          block_hash: transaction.block_hash,
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
           index: 1,
-          block_index: 1,
           value: i * 10 ** 18
         )
 
@@ -1202,6 +1445,67 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert response = json_response(request, 200)
 
       assert Enum.count(response["items"]) == 6
+    end
+
+    test "filter by token contract address include drops every occurrence of an excluded hash", %{conn: conn} do
+      token_a = insert(:token)
+      token_b = insert(:token)
+      token_c = insert(:token)
+
+      transaction = :transaction |> insert() |> with_block()
+
+      for {token, log_index} <- Enum.with_index([token_a, token_b, token_c]) do
+        insert(:token_transfer,
+          token_contract_address: token.contract_address,
+          transaction: transaction,
+          block_number: transaction.block_number,
+          log_index: log_index
+        )
+      end
+
+      request =
+        get(conn, "/api/v2/advanced-filters", %{
+          "token_contract_address_hashes_to_include" =>
+            "#{token_a.contract_address_hash},#{token_a.contract_address_hash},#{token_b.contract_address_hash}",
+          "token_contract_address_hashes_to_exclude" => to_string(token_a.contract_address_hash)
+        })
+
+      assert response = json_response(request, 200)
+
+      assert [item] = response["items"]
+      assert item["token"]["address_hash"] == Address.checksum(token_b.contract_address_hash)
+    end
+
+    test "filter by token contract address keeps the exclusion when it empties the include list", %{conn: conn} do
+      token_a = insert(:token)
+      token_b = insert(:token)
+      token_c = insert(:token)
+
+      transaction = :transaction |> insert() |> with_block()
+
+      for {token, log_index} <- Enum.with_index([token_a, token_b, token_c]) do
+        insert(:token_transfer,
+          token_contract_address: token.contract_address,
+          transaction: transaction,
+          block_number: transaction.block_number,
+          log_index: log_index
+        )
+      end
+
+      request =
+        get(conn, "/api/v2/advanced-filters", %{
+          "token_contract_address_hashes_to_include" =>
+            "#{token_a.contract_address_hash},#{token_a.contract_address_hash}",
+          "token_contract_address_hashes_to_exclude" => to_string(token_a.contract_address_hash)
+        })
+
+      assert response = json_response(request, 200)
+
+      assert response["items"] |> Enum.map(& &1["token"]["address_hash"]) |> Enum.sort() ==
+               Enum.sort([
+                 Address.checksum(token_b.contract_address_hash),
+                 Address.checksum(token_c.contract_address_hash)
+               ])
     end
 
     test "filter by token contract address exclude", %{conn: conn} do
@@ -1333,7 +1637,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
         to_timestamp = List.last(transactions).block.timestamp
 
         params = %{
-          "tx_types" => "coin_transfer,ERC-20",
+          "transaction_types" => "COIN_TRANSFER,ERC-20",
           "methods" => method_id_string,
           "age_from" => from_timestamp |> DateTime.to_iso8601(),
           "age_to" => to_timestamp |> DateTime.to_iso8601(),
@@ -1355,7 +1659,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
 
         check_paginated_response(
           AdvancedFilter.list(
-            tx_types: ["COIN_TRANSFER", "ERC-20"],
+            transaction_types: ["COIN_TRANSFER", "ERC-20"],
             methods: ["0xa9059cbb"],
             age: [from: from_timestamp, to: to_timestamp],
             from_address_hashes: [
@@ -1384,9 +1688,30 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
     end
   end
 
+  describe "/advanced_filters/methods" do
+    test "returns default list of methods", %{conn: conn} do
+      request = get(conn, "/api/v2/advanced-filters/methods")
+      assert response = json_response(request, 200)
+      assert is_list(response)
+      assert length(response) > 0
+
+      Enum.each(response, fn method ->
+        assert %{"method_id" => method_id, "name" => name} = method
+        assert method_id =~ ~r/^0x[0-9a-f]{8}$/
+        assert is_binary(name) and name != ""
+      end)
+    end
+  end
+
   describe "/advanced_filters/methods?q=" do
     test "returns empty list if method does not exist", %{conn: conn} do
       request = get(conn, "/api/v2/advanced-filters/methods", %{"q" => "foo"})
+      assert response = json_response(request, 200)
+      assert response == []
+    end
+
+    test "returns empty list for empty q", %{conn: conn} do
+      request = get(conn, "/api/v2/advanced-filters/methods", %{"q" => ""})
       assert response = json_response(request, 200)
       assert response == []
     end
@@ -1434,6 +1759,39 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert response = json_response(request, 200)
       assert response == [%{"method_id" => "0x60fe47b1", "name" => ""}]
     end
+  end
+
+  defp set_denormalization_finished(tt: tt_finished?, transactions: transactions_finished?) do
+    old_tt_finished? = BackgroundMigrations.get_tt_denormalization_finished()
+    old_transactions_finished? = BackgroundMigrations.get_transactions_denormalization_finished()
+
+    BackgroundMigrations.set_tt_denormalization_finished(tt_finished?)
+    BackgroundMigrations.set_transactions_denormalization_finished(transactions_finished?)
+
+    on_exit(fn ->
+      BackgroundMigrations.set_tt_denormalization_finished(old_tt_finished?)
+      BackgroundMigrations.set_transactions_denormalization_finished(old_transactions_finished?)
+    end)
+  end
+
+  defp assert_only_consensus_token_transfers_returned(conn) do
+    consensus_transaction = :transaction |> insert() |> with_block()
+    insert(:token_transfer, transaction: consensus_transaction)
+
+    non_consensus_block = insert(:block, consensus: false)
+    non_consensus_transaction = :transaction |> insert() |> with_block()
+
+    insert(:token_transfer,
+      transaction: non_consensus_transaction,
+      block: non_consensus_block,
+      block_number: non_consensus_block.number,
+      block_consensus: false
+    )
+
+    request = get(conn, "/api/v2/advanced-filters", %{"transaction_types" => "ERC-20"})
+
+    assert response = json_response(request, 200)
+    assert Enum.map(response["items"], & &1["hash"]) == [to_string(consensus_transaction.hash)]
   end
 
   defp check_paginated_response(all_advanced_filters, first_page, second_page) do

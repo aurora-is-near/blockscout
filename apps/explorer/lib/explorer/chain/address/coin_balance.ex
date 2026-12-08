@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Address.CoinBalance do
   @moduledoc """
   The `t:Explorer.Chain.Wei.t/0` `value` of `t:Explorer.Chain.Address.t/0` at the end of a `t:Explorer.Chain.Block.t/0`
@@ -6,8 +7,12 @@ defmodule Explorer.Chain.Address.CoinBalance do
 
   use Explorer.Schema
 
-  alias Explorer.{Chain, PagingOptions, Repo}
-  alias Explorer.Chain.{Address, Block, Hash, InternalTransaction, Transaction, Wei}
+  use Utils.RuntimeEnvHelper,
+    chain_type: [:explorer, :chain_type],
+    arc_native_token_address: [:indexer, [:arc, :arc_native_token_address]]
+
+  alias Explorer.{Chain, Helper, PagingOptions, Repo}
+  alias Explorer.Chain.{Address, Block, Hash, InternalTransaction, TokenTransfer, Transaction, Wei}
   alias Explorer.Chain.Address.CoinBalance
 
   @optional_fields ~w(value value_fetched_at)a
@@ -128,10 +133,15 @@ defmodule Explorer.Chain.Address.CoinBalance do
         ) :: {:ok, accumulator}
         when accumulator: term()
   def stream_unfetched_balances(initial, reducer, limited? \\ false) when is_function(reducer, 2) do
+    # Balances at non-traceable block numbers are skipped by the catch-up fetcher
+    # (see `Indexer.Fetcher.CoinBalance.Helper.run/3`), so they must be excluded
+    # here as well. Otherwise they are never marked as fetched and, once their
+    # count reaches the init query limit, they shadow all fetchable balances.
     query =
       from(
         balance in CoinBalance,
         where: is_nil(balance.value_fetched_at),
+        where: ^Helper.traceable_block_numbers_dynamic(:block_number),
         select: %{address_hash: balance.address_hash, block_number: balance.block_number}
       )
 
@@ -162,32 +172,34 @@ defmodule Explorer.Chain.Address.CoinBalance do
   def get_coin_balance(address_hash, block_number, options \\ []) do
     query = fetch_coin_balance(address_hash, block_number)
 
-    Chain.select_repo(options).one(query)
+    case Chain.select_repo(options).one(query) do
+      nil ->
+        nil
+
+      balance ->
+        [balance] = preload_transactions([balance], options)
+        balance
+    end
   end
 
   @doc """
-  Retrieves paginated coin balance records for a given address with timestamp interpolation.
+  Retrieves paginated coin balance records for a given address hash with timestamp interpolation.
 
-  This function fetches coin balance history for an address, applying pagination
-  and performing timestamp calculations for blocks. It includes an optimization
-  that returns an empty list immediately when the paging key is `{0}`, avoiding
-  unnecessary database queries. For other cases, it processes balances by
-  filtering records with values, calculating block timestamp ranges, and
-  interpolating timestamps for intermediate blocks when multiple blocks are
-  present.
+  Fetches coin balance history for an address, applying pagination and performing
+  timestamp calculations for blocks. Returns an empty list immediately when the
+  paging key is `{0}`, avoiding unnecessary database queries.
 
   ## Parameters
-  - `address`: Address.t() - The address record to fetch coin balances for
-  - `options`: [Chain.paging_options() | Chain.api?()] - Query options including
-    paging configuration and API mode selection
+  - `address_hash`: `Hash.Address.t()` - The address hash to fetch coin balances for.
+  - `options`: keyword list with paging and API mode options.
 
   ## Returns
   - `[t()]` - List of coin balance records sorted by block number in descending
     order, with interpolated timestamps, or empty list if paging key is `{0}` or
-    no balances exist
+    no balances exist.
   """
-  @spec address_to_coin_balances(Address.t(), [Chain.paging_options() | Chain.api?()]) :: [t()]
-  def address_to_coin_balances(address, options) do
+  @spec address_hash_to_coin_balances(Hash.Address.t(), [Chain.paging_options() | Chain.api?()]) :: [t()]
+  def address_hash_to_coin_balances(address_hash, options) do
     paging_options = Keyword.get(options, :paging_options, PagingOptions.default_paging_options())
 
     case paging_options do
@@ -195,13 +207,13 @@ defmodule Explorer.Chain.Address.CoinBalance do
         []
 
       _ ->
-        address_to_coin_balances_internal(address, options, paging_options)
+        address_hash_to_coin_balances_internal(address_hash, options, paging_options)
     end
   end
 
-  defp address_to_coin_balances_internal(address, options, paging_options) do
+  defp address_hash_to_coin_balances_internal(address_hash, options, paging_options) do
     balances_raw =
-      address.hash
+      address_hash
       |> fetch_coin_balances(paging_options)
       |> page_coin_balances(paging_options)
       |> Chain.select_repo(options).all()
@@ -287,12 +299,35 @@ defmodule Explorer.Chain.Address.CoinBalance do
       |> Chain.select_repo(options).one()
 
     if is_nil(transaction_hash) do
-      balance
-      |> preload_internal_transaction_query()
-      |> Chain.select_repo(options).one()
+      if chain_type() == :arc do
+        balance
+        |> preload_arc_native_token_transfer_query()
+        |> Chain.select_repo(options).one()
+      else
+        balance
+        |> preload_internal_transaction_query()
+        |> Chain.select_repo(options).one()
+      end
     else
       transaction_hash
     end
+  end
+
+  # On Arc, native-coin movement is emitted via EIP-7708 / NativeCoin* logs that
+  # don't show up in transaction `value` or internal transactions; the indexer
+  # normalizes them into `TokenTransfer` rows under the synthetic native token.
+  defp preload_arc_native_token_transfer_query(balance) do
+    {:ok, native_token_address_hash} = Chain.string_to_address_hash(arc_native_token_address())
+
+    TokenTransfer
+    |> where(
+      [tt],
+      tt.block_number == ^balance.block_number and
+        tt.token_contract_address_hash == ^native_token_address_hash and
+        (tt.from_address_hash == ^balance.address_hash or tt.to_address_hash == ^balance.address_hash)
+    )
+    |> select([tt], tt.transaction_hash)
+    |> limit(1)
   end
 
   defp preload_transaction_query(balance) do
@@ -308,19 +343,25 @@ defmodule Explorer.Chain.Address.CoinBalance do
     |> limit(1)
   end
 
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp preload_internal_transaction_query(balance) do
     InternalTransaction
+    |> InternalTransaction.join_transaction_query()
+    |> InternalTransaction.join_address_mapping_query(:from_address)
+    |> InternalTransaction.join_address_mapping_query(:to_address)
+    |> InternalTransaction.join_address_mapping_query(:created_contract_address)
     |> where(
       [internal_transaction],
       internal_transaction.block_number == ^balance.block_number and
         internal_transaction.type in ~w(call create create2 selfdestruct)a and
-        (is_nil(internal_transaction.call_type) or internal_transaction.call_type == :call) and
-        internal_transaction.value > ^0 and is_nil(internal_transaction.error) and
-        (internal_transaction.to_address_hash == ^balance.address_hash or
-           internal_transaction.from_address_hash == ^balance.address_hash or
-           internal_transaction.created_contract_address_hash == ^balance.address_hash)
+        (is_nil(coalesce(type(internal_transaction.call_type_enum, :string), internal_transaction.call_type)) or
+           coalesce(type(internal_transaction.call_type_enum, :string), internal_transaction.call_type) == ^"call") and
+        internal_transaction.value > ^0 and is_nil(internal_transaction.error_id) and
+        (as(:to_address_mapping).address_hash == ^balance.address_hash or
+           as(:from_address_mapping).address_hash == ^balance.address_hash or
+           as(:created_contract_address_mapping).address_hash == ^balance.address_hash)
     )
-    |> select([internal_transaction], internal_transaction.transaction_hash)
+    |> select([_internal_transaction, transaction], transaction.hash)
     |> limit(1)
   end
 
@@ -376,15 +417,20 @@ defmodule Explorer.Chain.Address.CoinBalance do
   end
 
   defp fetch_coin_balance(address_hash, block_number) do
-    coin_balance_subquery =
+    latest_balances_query =
       from(
         cb in CoinBalance,
         where: cb.address_hash == ^address_hash,
         where: cb.block_number <= ^block_number,
+        order_by: [desc: :block_number],
+        limit: ^2
+      )
+
+    coin_balance_subquery =
+      from(
+        cb in subquery(latest_balances_query),
         inner_join: b in Block,
         on: cb.block_number == b.number,
-        limit: ^2,
-        order_by: [desc: :block_number],
         select_merge: %{block_timestamp: b.timestamp}
       )
 

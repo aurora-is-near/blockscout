@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.ThirdPartyIntegrations.UniversalProxy do
   @moduledoc """
   A single point of entry for proxying third-party HTTP API endpoints
@@ -95,11 +96,10 @@ defmodule Explorer.ThirdPartyIntegrations.UniversalProxy do
          protocol: protocol
        })
        when protocol in [:http, :https] and not is_nil(url) and not is_nil(method) do
-    with {:invalid_config, false} <- {:invalid_config, is_nil(method)},
-         {:ok, %{status_code: status, body: body}} <-
-           HttpClient.request(method, url, headers, body, recv_timeout: @recv_timeout) do
-      {Helper.decode_json(body), status}
-    else
+    case HttpClient.request(method, url, headers, body, recv_timeout: @recv_timeout) do
+      {:ok, %{status_code: status, body: body}} ->
+        {Helper.decode_json(body), status}
+
       err ->
         Logger.error(fn -> ["#{@unexpected_error}: ", inspect(err)] end)
         {@unexpected_error, 500}
@@ -357,23 +357,23 @@ defmodule Explorer.ThirdPartyIntegrations.UniversalProxy do
   end
 
   defp config do
-    case :persistent_term.get(@cache_name, nil) do
-      config_string when not is_nil(config_string) ->
+    case config_json() do
+      config_string when is_binary(config_string) ->
         safe_parse_config_string(config_string)
 
-      nil ->
-        case HttpClient.get(config_url()) do
-          {:ok, %{status_code: 200, body: config_string}} ->
-            safe_parse_config_string(config_string, true)
+      _ ->
+        case :persistent_term.get(@cache_name, nil) do
+          config_string when not is_nil(config_string) ->
+            safe_parse_config_string(config_string)
 
-          _ ->
-            %{}
+          nil ->
+            fetch_config_from_url()
         end
     end
   end
 
   defp safe_parse_config_string(config_string, update_cache? \\ false) do
-    case Jason.decode(config_string) do
+    case Utils.JSON.decode(config_string) do
       {:ok, config} ->
         if update_cache?, do: :persistent_term.put(@cache_name, config_string)
         config
@@ -381,6 +381,20 @@ defmodule Explorer.ThirdPartyIntegrations.UniversalProxy do
       {:error, _} ->
         %{}
     end
+  end
+
+  defp fetch_config_from_url do
+    case HttpClient.get(config_url()) do
+      {:ok, %{status_code: 200, body: config_string}} ->
+        safe_parse_config_string(config_string, true)
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp config_json do
+    Application.get_env(:explorer, __MODULE__)[:config_json]
   end
 
   defp config_url do

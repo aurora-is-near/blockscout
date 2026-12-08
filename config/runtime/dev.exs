@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 import Config
 
 alias EthereumJSONRPC.Variant
@@ -65,7 +66,7 @@ queue_target = ConfigHelper.parse_integer_env_var("DATABASE_QUEUE_TARGET", 50)
 config :explorer, Explorer.Repo,
   database: database,
   hostname: hostname,
-  url: System.get_env("DATABASE_URL"),
+  url: ConfigHelper.parse_url_env_var("DATABASE_URL"),
   pool_size: pool_size,
   queue_target: queue_target
 
@@ -89,17 +90,6 @@ config :explorer, Explorer.Repo.Account,
   hostname: hostname_account,
   url: ExplorerConfigHelper.get_account_db_url(),
   pool_size: ConfigHelper.parse_integer_env_var("ACCOUNT_POOL_SIZE", 10),
-  queue_target: queue_target
-
-database_mud = if System.get_env("MUD_DATABASE_URL"), do: nil, else: database
-hostname_mud = if System.get_env("MUD_DATABASE_URL"), do: nil, else: hostname
-
-# Configure MUD indexer database
-config :explorer, Explorer.Repo.Mud,
-  database: database_mud,
-  hostname: hostname_mud,
-  url: ExplorerConfigHelper.get_mud_db_url(),
-  pool_size: ConfigHelper.parse_integer_env_var("MUD_POOL_SIZE", 10),
   queue_target: queue_target
 
 # Configure Suave database
@@ -129,10 +119,10 @@ for repo <- [
       Explorer.Repo.Beacon,
       Explorer.Repo.Blackfort,
       Explorer.Repo.Celo,
+      Explorer.Repo.Eden,
       Explorer.Repo.Filecoin,
       Explorer.Repo.Optimism,
       Explorer.Repo.PolygonEdge,
-      Explorer.Repo.PolygonZkevm,
       Explorer.Repo.RSK,
       Explorer.Repo.Scroll,
       Explorer.Repo.Shibarium,
@@ -147,7 +137,7 @@ for repo <- [
   config :explorer, repo,
     database: database,
     hostname: hostname,
-    url: System.get_env("DATABASE_URL"),
+    url: ConfigHelper.parse_url_env_var("DATABASE_URL"),
     pool_size: 1
 end
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.DenormalizationHelper do
   @moduledoc """
   Helper functions for dynamic logic based on denormalization migration completeness
@@ -11,20 +12,6 @@ defmodule Explorer.Chain.DenormalizationHelper do
       opts
     else
       Keyword.update(opts, :necessity_by_association, %{:block => necessity}, &Map.put(&1, :block, necessity))
-    end
-  end
-
-  @spec extend_transaction_block_necessity(keyword(), :optional | :required) :: keyword()
-  def extend_transaction_block_necessity(opts, necessity \\ :optional) do
-    if transactions_denormalization_finished?() do
-      opts
-    else
-      Keyword.update(
-        opts,
-        :necessity_by_association,
-        %{[transaction: :block] => necessity},
-        &(&1 |> Map.delete(:transaction) |> Map.put([transaction: :block], necessity))
-      )
     end
   end
 
@@ -63,4 +50,20 @@ defmodule Explorer.Chain.DenormalizationHelper do
   def transactions_denormalization_finished?, do: BackgroundMigrations.get_transactions_denormalization_finished()
 
   def tt_denormalization_finished?, do: BackgroundMigrations.get_tt_denormalization_finished()
+
+  @doc """
+    Checks if the `CreateTransactionsTokenTransferMethodIdOrderedIndex` heavy DB
+    index operation has been completed.
+
+    This index is created on the transactions table after the `has_token_transfers`
+    column is fully backfilled, making it a reliable signal that the column can be
+    safely used as an early filter in queries.
+
+    ## Returns
+    - `true` if the index has been created.
+    - `false` if the operation is still ongoing or the status is unknown.
+  """
+  @spec transaction_has_token_transfers_finished?() :: boolean()
+  def transaction_has_token_transfers_finished?,
+    do: BackgroundMigrations.get_heavy_indexes_create_transactions_token_transfer_method_id_ordered_index_finished()
 end

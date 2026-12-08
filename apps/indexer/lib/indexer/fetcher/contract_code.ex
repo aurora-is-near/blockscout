@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.ContractCode do
   @moduledoc """
   Fetches `contract_code` `t:Explorer.Chain.Address.t/0`.
@@ -61,18 +62,22 @@ defmodule Indexer.Fetcher.ContractCode do
 
   @spec async_fetch([Transaction.t()], boolean(), integer()) :: :ok
   def async_fetch(transactions, realtime?, timeout \\ 5000) when is_list(transactions) do
-    transaction_fields =
-      transactions
-      |> Enum.filter(&transaction_with_unfetched_created_contract_code?(&1))
-      |> Enum.map(&Map.take(&1, @transaction_fields))
-      |> Enum.uniq()
+    if __MODULE__.Supervisor.disabled?() do
+      :ok
+    else
+      transaction_fields =
+        transactions
+        |> Enum.filter(&transaction_with_unfetched_created_contract_code?(&1))
+        |> Enum.map(&Map.take(&1, @transaction_fields))
+        |> Enum.uniq()
 
-    BufferedTask.buffer(
-      __MODULE__,
-      transaction_fields,
-      realtime?,
-      timeout
-    )
+      BufferedTask.buffer(
+        __MODULE__,
+        transaction_fields,
+        realtime?,
+        timeout
+      )
+    end
   end
 
   @doc false
@@ -195,6 +200,23 @@ defmodule Indexer.Fetcher.ContractCode do
         code_addresses_params = Addresses.extract_addresses(%{codes: params})
         {:ok, code_addresses_params}
 
+      {:ok, %{params_list: params, errors: errors}} ->
+        unique_errors =
+          errors
+          |> Enum.map(fn
+            %{message: message} ->
+              message
+
+            error ->
+              inspect(error)
+          end)
+          |> Enum.uniq()
+
+        Logger.error(fn -> ["failed to fetch some contract codes: ", inspect(unique_errors)] end)
+
+        code_addresses_params = Addresses.extract_addresses(%{codes: params})
+        {:ok, code_addresses_params}
+
       error ->
         error
     end
@@ -240,6 +262,9 @@ defmodule Indexer.Fetcher.ContractCode do
       {:ok, %{addresses: addresses}} ->
         Accounts.drop(addresses)
         {:ok, addresses}
+
+      {:ok, _} ->
+        {:ok, []}
 
       {:error, step, reason, _changes_so_far} ->
         Logger.error(

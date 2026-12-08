@@ -1,9 +1,8 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Import.Runner.Celo.PendingAccountOperations do
   @moduledoc """
   Bulk imports `t:Explorer.Chain.Celo.PendingAccountOperation.t/0`.
   """
-
-  require Ecto.Query
 
   alias Ecto.{Changeset, Multi, Repo}
   alias Explorer.Chain.Celo.PendingAccountOperation

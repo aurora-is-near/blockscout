@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Block.Fetcher.Receipts do
   @moduledoc """
     Fetches and processes transaction receipts and logs for block indexing.
@@ -9,6 +10,7 @@ defmodule Indexer.Block.Fetcher.Receipts do
 
   require Logger
 
+  alias EthereumJSONRPC.Receipts
   alias Indexer.Block
 
   @doc """
@@ -27,7 +29,7 @@ defmodule Indexer.Block.Fetcher.Receipts do
       and logs with block numbers added where missing
     - `{:error, reason}` - Error occurred during fetch or processing
   """
-  @spec fetch(Block.Fetcher.t(), [map()]) :: {:ok, %{logs: [map()], receipts: [map()]}} | {:error, term()}
+  @spec fetch(Block.Fetcher.t(module()), [map()]) :: {:ok, %{logs: [map()], receipts: [map()]}} | {:error, term()}
   def fetch(state, transaction_params)
 
   def fetch(%Block.Fetcher{} = _state, []), do: {:ok, %{logs: [], receipts: []}}
@@ -39,9 +41,26 @@ defmodule Indexer.Block.Fetcher.Receipts do
     Logger.debug("fetching transaction receipts", count: Enum.count(transaction_params))
     stream_opts = [max_concurrency: state.receipts_concurrency, timeout: :infinity]
 
-    transaction_params
+    {block_numbers, filtered_transaction_params} =
+      if Application.get_env(:ethereum_jsonrpc, :receipts_by_block?) do
+        split_transaction_params(transaction_params)
+      else
+        {[], transaction_params}
+      end
+
+    filtered_transaction_params
     |> Enum.chunk_every(state.receipts_batch_size)
-    |> Task.async_stream(&EthereumJSONRPC.fetch_transaction_receipts(&1, json_rpc_named_arguments), stream_opts)
+    |> Enum.concat(block_numbers)
+    |> Task.async_stream(
+      fn
+        block_number when is_integer(block_number) ->
+          Receipts.fetch_by_block_numbers([block_number], json_rpc_named_arguments)
+
+        transactions when is_list(transactions) ->
+          EthereumJSONRPC.fetch_transaction_receipts(transactions, json_rpc_named_arguments)
+      end,
+      stream_opts
+    )
     |> Enum.reduce_while({:ok, %{logs: [], receipts: []}}, fn
       {:ok, {:ok, %{logs: logs, receipts: receipts}}}, {:ok, %{logs: acc_logs, receipts: acc_receipts}} ->
         {:cont, {:ok, %{logs: acc_logs ++ logs, receipts: acc_receipts ++ receipts}}}
@@ -53,7 +72,7 @@ defmodule Indexer.Block.Fetcher.Receipts do
         {:halt, {:error, reason}}
     end)
     |> case do
-      {:ok, receipt_params} -> {:ok, set_block_number_to_logs(receipt_params, transaction_params)}
+      {:ok, receipt_params} -> {:ok, set_block_number_and_transaction_index_to_logs(receipt_params, transaction_params)}
       other -> other
     end
   end
@@ -95,45 +114,56 @@ defmodule Indexer.Block.Fetcher.Receipts do
     end)
   end
 
-  # Updates block numbers in transaction logs by matching them with their parent transactions.
+  # Updates block numbers and transaction indexes in transaction logs by matching them with
+  # their parent transactions.
   #
-  # For logs with missing block numbers, finds the corresponding transaction and copies its
-  # block number to the log. Leaves logs with existing block numbers unchanged.
+  # Some clients omit `blockNumber` and/or `transactionIndex` in the logs returned within
+  # transaction receipts. Both fields are `NOT NULL` in the `logs` table, so they are restored
+  # from the corresponding transaction params. Logs with both fields set are left unchanged.
   #
   # ## Parameters
   # - `params`: Map containing logs and other optional data
-  # - `transaction_params`: List of transaction parameter maps with block numbers
+  # - `transaction_params`: List of transaction parameter maps with block numbers and indexes
   #
   # ## Returns
-  # - Updated params map with block numbers added to logs where missing
-  @spec set_block_number_to_logs(
+  # - Updated params map with block numbers and transaction indexes added to logs where missing
+  @spec set_block_number_and_transaction_index_to_logs(
           %{:logs => list(), optional(atom()) => any()},
           [%{:hash => EthereumJSONRPC.hash(), optional(atom()) => any()}]
         ) :: %{:logs => list(), optional(atom()) => any()}
-  defp set_block_number_to_logs(%{logs: logs} = params, transaction_params) do
-    logs_with_block_numbers =
-      Enum.map(logs, fn %{transaction_hash: transaction_hash, block_number: block_number} = log_params ->
-        if is_nil(block_number) do
-          transaction = find_transaction_by_hash(transaction_params, transaction_hash)
+  defp set_block_number_and_transaction_index_to_logs(%{logs: logs} = params, transaction_params) do
+    transaction_hash_to_transaction = Map.new(transaction_params, &{&1[:hash], &1})
 
-          %{log_params | block_number: transaction[:block_number]}
-        else
+    updated_logs =
+      Enum.map(logs, fn
+        %{block_number: block_number, transaction_index: transaction_index} = log_params
+        when is_nil(block_number) or is_nil(transaction_index) ->
+          transaction = transaction_hash_to_transaction[log_params.transaction_hash]
+
+          %{
+            log_params
+            | block_number: block_number || transaction[:block_number],
+              transaction_index: transaction_index || transaction[:index]
+          }
+
+        log_params ->
           log_params
-        end
       end)
 
-    %{params | logs: logs_with_block_numbers}
+    %{params | logs: updated_logs}
   end
 
-  # Finds a transaction in the list of transaction parameters by its hash.
-  @spec find_transaction_by_hash(
-          [%{:hash => EthereumJSONRPC.hash(), optional(atom()) => any()}],
-          EthereumJSONRPC.hash()
-        ) ::
-          %{:hash => EthereumJSONRPC.hash(), optional(atom()) => any()} | nil
-  defp find_transaction_by_hash(transaction_params, transaction_hash) do
-    Enum.find(transaction_params, fn transaction ->
-      transaction[:hash] == transaction_hash
+  defp split_transaction_params(transaction_params) do
+    max_receipts_by_block = Application.get_env(:ethereum_jsonrpc, :max_receipts_by_block)
+
+    transaction_params
+    |> Enum.group_by(& &1.block_number)
+    |> Enum.reduce({[], []}, fn {block_number, transaction_params}, {blocks_acc, transactions_acc} ->
+      if Enum.count(transaction_params) > max_receipts_by_block do
+        {blocks_acc, transaction_params ++ transactions_acc}
+      else
+        {[block_number | blocks_acc], transactions_acc}
+      end
     end)
   end
 end

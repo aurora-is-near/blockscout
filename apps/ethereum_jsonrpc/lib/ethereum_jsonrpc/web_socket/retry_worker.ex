@@ -1,11 +1,10 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule EthereumJSONRPC.WebSocket.RetryWorker do
   @moduledoc """
   Stores the unavailable websocket endpoint state and periodically checks if it is already available.
   """
 
   use GenServer
-
-  require Logger
 
   alias EthereumJSONRPC.WebSocket.Supervisor, as: WebSocketSupervisor
 

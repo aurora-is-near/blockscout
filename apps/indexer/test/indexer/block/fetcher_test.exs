@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Block.FetcherTest do
   # `async: false` due to use of named GenServer
   use EthereumJSONRPC.Case, async: false
@@ -10,21 +11,20 @@ defmodule Indexer.Block.FetcherTest do
   import EthereumJSONRPC, only: [integer_to_quantity: 1]
 
   alias Explorer.Chain
-  alias Explorer.Chain.Celo.Legacy.Events
-  alias Explorer.Chain.Celo.PendingAccountOperation
   alias Explorer.Chain.{Address, Log, Transaction, Wei}
-  alias Explorer.TestHelper
+  # alias Explorer.TestHelper
   alias Indexer.Block.Fetcher
   alias Indexer.BufferedTask
   alias Indexer.Fetcher.CoinBalance.Catchup, as: CoinBalanceCatchup
   alias Indexer.Fetcher.OnDemand.ContractCreator, as: ContractCreatorOnDemand
+  alias Indexer.Fetcher.TokenBalance.Current, as: TokenBalanceCurrent
+  alias Indexer.Fetcher.TokenBalance.Historical, as: TokenBalanceHistorical
 
   alias Indexer.Fetcher.{
     ContractCode,
     InternalTransaction,
     ReplacedTransaction,
     Token,
-    TokenBalance,
     UncleBlock
   }
 
@@ -71,12 +71,18 @@ defmodule Indexer.Block.FetcherTest do
       ContractCode.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
       InternalTransaction.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
       Token.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
-      TokenBalance.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+      TokenBalanceHistorical.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+      TokenBalanceCurrent.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
       ReplacedTransaction.Supervisor.Case.start_supervised!()
       {:ok, _pid} = ContractCreatorOnDemand.start_link([[], []])
 
+      start_supervised!({Task.Supervisor, name: Indexer.TaskSupervisor})
+
       UncleBlock.Supervisor.Case.start_supervised!(
-        block_fetcher: %Fetcher{json_rpc_named_arguments: json_rpc_named_arguments}
+        block_fetcher: %Fetcher{
+          json_rpc_named_arguments: json_rpc_named_arguments,
+          task_supervisor: Indexer.TaskSupervisor
+        }
       )
 
       Application.put_env(:indexer, Indexer.Fetcher.Celo.EpochBlockOperations.Supervisor, disabled?: true)
@@ -87,7 +93,8 @@ defmodule Indexer.Block.FetcherTest do
         block_fetcher: %Fetcher{
           broadcast: false,
           callback_module: Indexer.Block.Catchup.Fetcher,
-          json_rpc_named_arguments: json_rpc_named_arguments
+          json_rpc_named_arguments: json_rpc_named_arguments,
+          task_supervisor: Indexer.TaskSupervisor
         }
       }
     end
@@ -292,6 +299,13 @@ defmodule Indexer.Block.FetcherTest do
     test "can import range with all synchronous imported schemas", %{
       block_fetcher: %Fetcher{json_rpc_named_arguments: json_rpc_named_arguments} = block_fetcher
     } do
+      initial_env = Application.get_env(:indexer, Indexer.Fetcher.InternalTransaction)
+
+      on_exit(fn ->
+        Application.put_env(:indexer, Indexer.Fetcher.InternalTransaction, initial_env)
+      end)
+
+      Application.put_env(:indexer, Indexer.Fetcher.InternalTransaction, disabled?: false)
       block_number = @first_full_block_number
 
       if Application.get_env(:explorer, :chain_type) == :filecoin do
@@ -664,7 +678,8 @@ defmodule Indexer.Block.FetcherTest do
                             bytes:
                               <<83, 189, 136, 72, 114, 222, 62, 72, 134, 146, 136, 27, 174, 236, 38, 46, 123, 149, 35,
                                 77, 57, 101, 36, 140, 57, 254, 153, 47, 255, 212, 51, 229>>
-                          }
+                          },
+                          transaction_index: 0
                         }
                       ],
                       transactions: [
@@ -809,18 +824,26 @@ defmodule Indexer.Block.FetcherTest do
   end
 
   if @chain_identity == {:optimism, :celo} do
+    alias Explorer.Chain.Celo.Legacy.Events
+    alias Explorer.Chain.Celo.PendingAccountOperation
+
     describe "import_range/2 celo" do
       setup %{json_rpc_named_arguments: json_rpc_named_arguments} do
         CoinBalanceCatchup.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
         ContractCode.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
         InternalTransaction.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
         Token.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
-        TokenBalance.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+        TokenBalanceHistorical.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+        TokenBalanceCurrent.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
         ReplacedTransaction.Supervisor.Case.start_supervised!()
         {:ok, _pid} = ContractCreatorOnDemand.start_link([[], []])
+        start_supervised!({Task.Supervisor, name: Indexer.TaskSupervisor})
 
         UncleBlock.Supervisor.Case.start_supervised!(
-          block_fetcher: %Fetcher{json_rpc_named_arguments: json_rpc_named_arguments}
+          block_fetcher: %Fetcher{
+            json_rpc_named_arguments: json_rpc_named_arguments,
+            task_supervisor: Indexer.TaskSupervisor
+          }
         )
 
         Application.put_env(:indexer, Indexer.Fetcher.Celo.EpochBlockOperations.Supervisor, disabled?: true)
@@ -831,7 +854,8 @@ defmodule Indexer.Block.FetcherTest do
           block_fetcher: %Fetcher{
             broadcast: false,
             callback_module: Indexer.Block.Catchup.Fetcher,
-            json_rpc_named_arguments: json_rpc_named_arguments
+            json_rpc_named_arguments: json_rpc_named_arguments,
+            task_supervisor: Indexer.TaskSupervisor
           }
         }
       end
@@ -1183,7 +1207,8 @@ defmodule Indexer.Block.FetcherTest do
                               bytes:
                                 <<83, 189, 136, 72, 114, 222, 62, 72, 134, 146, 136, 27, 174, 236, 38, 46, 123, 149, 35,
                                   77, 57, 101, 36, 140, 57, 254, 153, 47, 255, 212, 51, 229>>
-                            }
+                            },
+                            transaction_index: 0
                           },
                           %Log{
                             index: 1,
@@ -1192,7 +1217,8 @@ defmodule Indexer.Block.FetcherTest do
                               bytes:
                                 <<83, 189, 136, 72, 114, 222, 62, 72, 134, 146, 136, 27, 174, 236, 38, 46, 123, 149, 35,
                                   77, 57, 101, 36, 140, 57, 254, 153, 47, 255, 212, 51, 229>>
-                            }
+                            },
+                            transaction_index: 0
                           }
                         ],
                         transactions: [

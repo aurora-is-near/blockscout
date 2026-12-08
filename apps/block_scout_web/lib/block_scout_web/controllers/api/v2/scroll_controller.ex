@@ -1,14 +1,20 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.ScrollController do
   use BlockScoutWeb, :controller
+  use OpenApiSpex.ControllerSpecs
 
   import BlockScoutWeb.Chain,
     only: [
-      next_page_params: 3,
-      paging_options: 1,
-      split_list_by_page: 1
+      paginate_list: 3,
+      paging_options: 1
     ]
 
+  alias BlockScoutWeb.Schemas.API.V2.ErrorResponses.NotFoundResponse
   alias Explorer.Chain.Scroll.Reader
+
+  plug(OpenApiSpex.Plug.CastAndValidate, json_render_error_v2: true)
+
+  tags(["scroll"])
 
   @api_true [api?: true]
 
@@ -16,11 +22,30 @@ defmodule BlockScoutWeb.API.V2.ScrollController do
 
   @batch_necessity_by_association %{:bundle => :optional}
 
+  operation :batch,
+    summary: "Batch by its number.",
+    description: "Retrieves batch info by the given number.",
+    parameters: [
+      %OpenApiSpex.Parameter{
+        name: :number,
+        in: :path,
+        schema: Schemas.General.IntegerString,
+        required: true,
+        description: "Batch number in the path."
+      }
+      | base_params()
+    ],
+    responses: [
+      ok: {"Batch info.", "application/json", Schemas.Scroll.Batch},
+      unprocessable_entity: JsonErrorResponse.response(),
+      not_found: NotFoundResponse.response()
+    ]
+
   @doc """
     Function to handle GET requests to `/api/v2/scroll/batches/:number` endpoint.
   """
   @spec batch(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def batch(conn, %{"number" => number}) do
+  def batch(conn, %{number: number}) do
     {number, ""} = Integer.parse(number)
 
     options =
@@ -38,19 +63,40 @@ defmodule BlockScoutWeb.API.V2.ScrollController do
     end
   end
 
+  operation :batches,
+    summary: "List batches.",
+    description: "Retrieves a paginated list of batches.",
+    parameters:
+      base_params() ++
+        define_paging_params([
+          "number"
+        ]),
+    responses: [
+      ok:
+        {"List of batches.", "application/json",
+         paginated_response(
+           items: Schemas.Scroll.Batch,
+           next_page_params_example: %{
+             "number" => 502_655
+           }
+         )},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
     Function to handle GET requests to `/api/v2/scroll/batches` endpoint.
   """
   @spec batches(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def batches(conn, params) do
-    {batches, next_page} =
+    batches_options =
       params
       |> paging_options()
       |> Keyword.merge(@api_true)
-      |> Reader.batches()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, batches, params)
+    {batches, next_page_params} =
+      batches_options
+      |> Reader.batches()
+      |> paginate_list(params, batches_options[:paging_options])
 
     conn
     |> put_status(200)
@@ -59,6 +105,15 @@ defmodule BlockScoutWeb.API.V2.ScrollController do
       next_page_params: next_page_params
     })
   end
+
+  operation :batches_count,
+    summary: "Number of batches in the list.",
+    description: "Retrieves a size of the batch list.",
+    parameters: base_params(),
+    responses: [
+      ok: {"Number of items in the batch list.", "application/json", %Schema{type: :integer, nullable: false}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
 
   @doc """
     Function to handle GET requests to `/api/v2/scroll/batches/count` endpoint.
@@ -70,19 +125,40 @@ defmodule BlockScoutWeb.API.V2.ScrollController do
     |> render(:scroll_batches_count, %{count: batch_latest_number() + 1})
   end
 
+  operation :deposits,
+    summary: "List deposits.",
+    description: "Retrieves a paginated list of deposits.",
+    parameters:
+      base_params() ++
+        define_paging_params([
+          "id"
+        ]),
+    responses: [
+      ok:
+        {"List of deposits.", "application/json",
+         paginated_response(
+           items: Schemas.Scroll.Bridge,
+           next_page_params_example: %{
+             "id" => 986_043
+           }
+         )},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
     Function to handle GET requests to `/api/v2/scroll/deposits` endpoint.
   """
   @spec deposits(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def deposits(conn, params) do
-    {deposits, next_page} =
+    deposits_options =
       params
       |> paging_options()
       |> Keyword.merge(@api_true)
-      |> Reader.deposits()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, deposits, params)
+    {deposits, next_page_params} =
+      deposits_options
+      |> Reader.deposits()
+      |> paginate_list(params, deposits_options[:paging_options])
 
     conn
     |> put_status(200)
@@ -92,6 +168,15 @@ defmodule BlockScoutWeb.API.V2.ScrollController do
       type: :deposits
     })
   end
+
+  operation :deposits_count,
+    summary: "Number of deposits in the list.",
+    description: "Retrieves a size of the deposits list.",
+    parameters: base_params(),
+    responses: [
+      ok: {"Number of items in the deposits list.", "application/json", %Schema{type: :integer, nullable: true}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
 
   @doc """
     Function to handle GET requests to `/api/v2/scroll/deposits/count` endpoint.
@@ -105,19 +190,40 @@ defmodule BlockScoutWeb.API.V2.ScrollController do
     |> render(:scroll_bridge_items_count, %{count: count})
   end
 
+  operation :withdrawals,
+    summary: "List withdrawals.",
+    description: "Retrieves a paginated list of withdrawals.",
+    parameters:
+      base_params() ++
+        define_paging_params([
+          "id"
+        ]),
+    responses: [
+      ok:
+        {"List of withdrawals.", "application/json",
+         paginated_response(
+           items: Schemas.Scroll.Bridge,
+           next_page_params_example: %{
+             "id" => 220_243
+           }
+         )},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
     Function to handle GET requests to `/api/v2/scroll/withdrawals` endpoint.
   """
   @spec withdrawals(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def withdrawals(conn, params) do
-    {withdrawals, next_page} =
+    withdrawals_options =
       params
       |> paging_options()
       |> Keyword.merge(@api_true)
-      |> Reader.withdrawals()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, withdrawals, params)
+    {withdrawals, next_page_params} =
+      withdrawals_options
+      |> Reader.withdrawals()
+      |> paginate_list(params, withdrawals_options[:paging_options])
 
     conn
     |> put_status(200)
@@ -127,6 +233,15 @@ defmodule BlockScoutWeb.API.V2.ScrollController do
       type: :withdrawals
     })
   end
+
+  operation :withdrawals_count,
+    summary: "Number of withdrawals in the list.",
+    description: "Retrieves a size of the withdrawals list.",
+    parameters: base_params(),
+    responses: [
+      ok: {"Number of items in the withdrawals list.", "application/json", %Schema{type: :integer, nullable: true}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
 
   @doc """
     Function to handle GET requests to `/api/v2/scroll/withdrawals/count` endpoint.

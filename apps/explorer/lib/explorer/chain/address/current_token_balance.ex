@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Address.CurrentTokenBalance do
   @moduledoc """
   Represents the current token balance from addresses according to the last block.
@@ -14,8 +15,10 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
   import Explorer.Chain.SmartContract.Proxy.Models.Implementation, only: [proxy_implementations_association: 0]
 
   alias Explorer.{Chain, PagingOptions, Repo}
-  alias Explorer.Chain.{Address, Block, CurrencyHelper, Hash, Token}
+  alias Explorer.Chain.{Address, Block, Hash, Token}
   alias Explorer.Chain.Address.TokenBalance
+  alias Explorer.Chain.Cache.BackgroundMigrations
+  alias Explorer.Utility.MissingBalanceOfToken
 
   @default_paging_options %PagingOptions{page_size: 50}
 
@@ -28,6 +31,8 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
    *  `value` - The value that's represents the balance.
    *  `token_id` - The token_id of the transferred token (applicable for ERC-1155)
    *  `token_type` - The type of the token
+   *  `refetch_after` - when to refetch the balance
+   *  `retries_count` - number of times the balance has been retried
   """
   typed_schema "address_current_token_balances" do
     field(:value, :decimal)
@@ -40,6 +45,8 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
     field(:distinct_token_instances_count, :integer, virtual: true)
     field(:token_ids, {:array, :decimal}, virtual: true)
     field(:preloaded_token_instances, {:array, :any}, virtual: true)
+    field(:refetch_after, :utc_datetime_usec)
+    field(:retries_count, :integer)
 
     # A transient field for deriving token holder count deltas during address_current_token_balances upserts
     field(:old_value, :decimal)
@@ -58,7 +65,7 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
     timestamps()
   end
 
-  @optional_fields ~w(value value_fetched_at token_id)a
+  @optional_fields ~w(value value_fetched_at token_id refetch_after retries_count)a
   @required_fields ~w(address_hash block_number token_contract_address_hash token_type)a
   @allowed_fields @optional_fields ++ @required_fields
 
@@ -162,23 +169,67 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
       ctb in __MODULE__,
       where: ctb.token_contract_address_hash == ^token_contract_address_hash,
       where: ctb.address_hash != ^@burn_address_hash,
-      where: ctb.value > 0
+      where: ctb.value > 0 or ctb.token_type == "ERC-7984"
     )
   end
 
+  @doc """
+  Builds a `t:Ecto.Query.dynamic_expr/0` for the fiat value of a token balance.
+
+  `tokens.fiat_value` is the price of one *displayed* unit of the token, which
+  for an [ERC-8056](https://eips.ethereum.org/EIPS/eip-8056) token is not the
+  same as one raw unit: what trades, and what a price source therefore quotes,
+  is the UI amount. So the raw balance is scaled by the multiplier before it is
+  priced, and the `CASE` falls back to `1e18` — a multiplier of exactly one —
+  for every token that does not implement the standard.
+
+  The branch mirrors `Explorer.Chain.Token.effective_ui_multiplier/2`: a
+  scheduled change takes effect with nothing happening on chain and nothing
+  written to the database, so which of the two stored values applies has to be
+  decided against the clock. It is the database clock here rather than the
+  application's, which keeps the expression free of a timestamp parameter; both
+  are UTC and the difference between them is far below the resolution at which
+  a multiplier change matters.
+
+  Expects the `tokens` table as the second binding.
+  """
+  @spec fiat_value_query() :: Ecto.Query.dynamic_expr()
   def fiat_value_query do
-    dynamic([ctb, t], ctb.value * t.fiat_value / fragment("10 ^ ?", t.decimals))
+    dynamic(
+      [ctb, t],
+      fragment(
+        """
+        ? * CASE
+              WHEN ? IS NULL THEN 1000000000000000000
+              WHEN ? IS NOT NULL AND ? IS NOT NULL AND ? <= (now() AT TIME ZONE 'utc') THEN ?
+              ELSE ?
+            END * ? / (10 ^ ?) / 1000000000000000000
+        """,
+        ctb.value,
+        t.ui_multiplier,
+        t.new_ui_multiplier,
+        t.ui_multiplier_effective_at,
+        t.ui_multiplier_effective_at,
+        t.new_ui_multiplier,
+        t.ui_multiplier,
+        t.fiat_value,
+        t.decimals
+      )
+    )
   end
 
   @doc """
-  Builds an `t:Ecto.Query.t/0` to fetch the current token balances of the given addresses (include unfetched).
+  Builds an `t:Ecto.Query.t/0` to fetch the current token balances of the given addresses (include unfetched)
+  with `block_number` older than the given stale balance window.
   """
-  def last_token_balances_include_unfetched(address_hashes) do
+  def last_token_balances_include_unfetched(address_hashes, stale_balance_window) when is_list(address_hashes) do
     fiat_balance = fiat_value_query()
 
     from(
       ctb in __MODULE__,
       where: ctb.address_hash in ^address_hashes,
+      where: ctb.token_type != "ERC-7984",
+      where: ctb.block_number < ^stale_balance_window,
       left_join: t in assoc(ctb, :token),
       on: ctb.token_contract_address_hash == t.contract_address_hash,
       preload: [token: t],
@@ -198,7 +249,7 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
     from(
       ctb in __MODULE__,
       where: ctb.address_hash == ^address_hash,
-      where: ctb.value > 0,
+      where: ctb.value > 0 or ctb.token_type == "ERC-7984",
       left_join: t in assoc(ctb, :token),
       on: ctb.token_contract_address_hash == t.contract_address_hash,
       preload: [token: t],
@@ -216,7 +267,7 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
     from(
       ctb in __MODULE__,
       where: ctb.address_hash == ^address_hash,
-      where: ctb.value > 0,
+      where: ctb.value > 0 or ctb.token_type == "ERC-7984",
       left_join: t in assoc(ctb, :token),
       on: ctb.token_contract_address_hash == t.contract_address_hash,
       preload: [token: t],
@@ -303,14 +354,14 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
   @doc """
   Builds an `t:Ecto.Query.t/0` to fetch addresses that hold the token.
 
-  Token holders cannot be the burn address (#{@burn_address_hash}) and must have a non-zero value.
+  Token holders cannot be the burn address (#{@burn_address_hash}) and must have a non-zero value or be an ERC-7984 token.
   """
   def token_holders_query(token_contract_address_hash) do
     from(
       tb in __MODULE__,
       where: tb.token_contract_address_hash == ^token_contract_address_hash,
       where: tb.address_hash != ^@burn_address_hash,
-      where: tb.value > 0
+      where: tb.value > 0 or tb.token_type == "ERC-7984"
     )
   end
 
@@ -334,24 +385,53 @@ defmodule Explorer.Chain.Address.CurrentTokenBalance do
   end
 
   @doc """
-  Converts CurrentTokenBalances to CSV format. Used in `BlockScoutWeb.API.V2.CsvExportController.export_token_holders/2`
+  Returns a stream of all current token balances that weren't fetched values.
   """
-  @spec to_csv_format([t()], Token.t()) :: (any(), any() -> {:halted, any()} | {:suspended, any(), (any() -> any())})
-  def to_csv_format(holders, token) do
-    row_names = [
-      "HolderAddress",
-      "Balance"
-    ]
+  @spec stream_unfetched_current_token_balances(
+          initial :: accumulator,
+          reducer :: (entry :: __MODULE__.t(), accumulator -> accumulator),
+          limited? :: boolean()
+        ) :: {:ok, accumulator}
+        when accumulator: term()
+  def stream_unfetched_current_token_balances(initial, reducer, limited? \\ false) when is_function(reducer, 2) do
+    unfetched_current_token_balances()
+    |> MissingBalanceOfToken.filter_token_balances_query()
+    |> TokenBalance.add_token_balances_fetcher_limit(limited?)
+    |> Repo.stream_reduce(initial, reducer)
+  end
 
-    holders_list =
-      holders
-      |> Stream.map(fn ctb ->
-        [
-          Address.checksum(ctb.address_hash),
-          ctb.value |> CurrencyHelper.divide_decimals(token.decimals) |> Decimal.to_string(:xsd)
-        ]
-      end)
+  @doc """
+  Builds an `Ecto.Query` to fetch the unfetched current token balances.
 
-    Stream.concat([row_names], holders_list)
+  Unfetched current token balances are the ones that have the column `value_fetched_at` nil or the value is null. This query also
+  ignores the burn_address for tokens ERC-721 since the most tokens ERC-721 don't allow get the
+  balance for burn_address.
+  """
+  # credo:disable-for-next-line /Complexity/
+  def unfetched_current_token_balances do
+    if BackgroundMigrations.get_ctb_token_type_finished() do
+      from(
+        ctb in __MODULE__,
+        where:
+          ((ctb.address_hash != ^@burn_address_hash and ctb.token_type == "ERC-721") or ctb.token_type == "ERC-20" or
+             ctb.token_type == "ERC-8056" or
+             ctb.token_type == "ZRC-2" or
+             ctb.token_type == "ERC-1155" or ctb.token_type == "ERC-404") and
+            (is_nil(ctb.value_fetched_at) or is_nil(ctb.value)) and
+            (is_nil(ctb.refetch_after) or ctb.refetch_after < ^Timex.now())
+      )
+    else
+      from(
+        ctb in __MODULE__,
+        join: t in Token,
+        on: ctb.token_contract_address_hash == t.contract_address_hash,
+        where:
+          ((ctb.address_hash != ^@burn_address_hash and t.type == "ERC-721") or t.type == "ERC-20" or
+             t.type == "ERC-8056" or t.type == "ZRC-2" or
+             t.type == "ERC-1155" or t.type == "ERC-404") and
+            (is_nil(ctb.value_fetched_at) or is_nil(ctb.value)) and
+            (is_nil(ctb.refetch_after) or ctb.refetch_after < ^Timex.now())
+      )
+    end
   end
 end

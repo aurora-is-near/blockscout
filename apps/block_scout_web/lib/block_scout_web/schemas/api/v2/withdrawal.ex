@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.Schemas.API.V2.Withdrawal do
   @moduledoc """
   This module defines the schema for the Withdrawal struct.
@@ -7,6 +8,7 @@ defmodule BlockScoutWeb.Schemas.API.V2.Withdrawal do
   alias OpenApiSpex.Schema
 
   OpenApiSpex.schema(%{
+    title: "BeaconWithdrawal",
     type: :object,
     properties: %{
       index: %Schema{type: :integer, nullable: false},

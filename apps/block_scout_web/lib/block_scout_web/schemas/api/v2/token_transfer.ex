@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.Schemas.API.V2.TokenTransfer.TransactionHashCustomization do
   @moduledoc false
   use Utils.RuntimeEnvHelper,
@@ -116,16 +117,25 @@ defmodule BlockScoutWeb.Schemas.API.V2.TokenTransfer.TotalERC1155 do
 end
 
 defmodule BlockScoutWeb.Schemas.API.V2.TokenTransfer.Total do
-  @moduledoc false
+  @moduledoc """
+  `total` shape for fungible-amount token transfers (ERC-20, ERC-8056, ZRC-2, ERC-7984).
+  """
   require OpenApiSpex
 
   alias BlockScoutWeb.Schemas.API.V2.General
+  alias BlockScoutWeb.Schemas.Helper
 
   OpenApiSpex.schema(%{
+    title: "TokenTransferTotalFungible",
     type: :object,
     properties: %{
       value: General.IntegerStringNullable,
-      decimals: General.IntegerStringNullable
+      decimals: General.IntegerStringNullable,
+      ui_multiplier:
+        Helper.describe_inline(
+          General.IntegerStringNullable.schema(),
+          "ERC-8056 multiplier that was in force when this transfer happened, with 18 decimals of precision."
+        )
     },
     required: [:value, :decimals],
     additionalProperties: false

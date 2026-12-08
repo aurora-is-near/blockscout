@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.TokenTransferTokenType do
   @moduledoc """
   Migrates all token_transfers to have set token_type
@@ -60,7 +61,9 @@ defmodule Explorer.Migrator.TokenTransferTokenType do
         ]
       )
 
-    Repo.update_all(query, [], timeout: :infinity)
+    {count, _} = Repo.update_all(query, [], timeout: :infinity)
+
+    count
   end
 
   @impl FillingMigration

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.RPC.AddressController do
   use BlockScoutWeb, :controller
 
@@ -5,7 +6,7 @@ defmodule BlockScoutWeb.API.RPC.AddressController do
   alias BlockScoutWeb.API.RPC.Helper
   alias BlockScoutWeb.Chain, as: BlockScoutWebChain
   alias Explorer.{Chain, Etherscan}
-  alias Explorer.Chain.{Address, Wei}
+  alias Explorer.Chain.{Address, PendingOperationsHelper, Wei}
   alias Explorer.Etherscan.{Addresses, Blocks}
   alias Explorer.Helper, as: ExplorerHelper
   alias Indexer.Fetcher.OnDemand.CoinBalance, as: CoinBalanceOnDemand
@@ -14,6 +15,7 @@ defmodule BlockScoutWeb.API.RPC.AddressController do
 
   @invalid_address_message "Invalid address format"
   @invalid_contract_address_message "Invalid contract address format"
+  @no_internal_transactions_message "No internal transactions found"
   @no_token_transfers_message "No token transfers found"
   @results_window 10000
   @results_window_too_large_message "Result window is too large, PageNo x Offset size must be less than or equal to #{@results_window}"
@@ -153,9 +155,14 @@ defmodule BlockScoutWeb.API.RPC.AddressController do
     end
   end
 
+  # The pending check here is deliberately strict (no chain head tolerance, see
+  # `blocks_pending_below_head_tolerance?/2`): the response is all-or-nothing for a single
+  # transaction, so a pending block means the whole result is missing.
   def txlistinternal(conn, params, transaction_param, :transaction) do
     with {:params, {:ok, options}} <- {:params, optional_params(params)},
          {:format, {:ok, transaction_hash}} <- to_transaction_hash(transaction_param),
+         {:ok, transaction} <- Chain.hash_to_transaction(transaction_hash),
+         {:pending, false} <- {:pending, PendingOperationsHelper.block_pending?(transaction.block_hash)},
          {:ok, internal_transactions} <- list_internal_transactions(transaction_hash, options) do
       render(conn, :txlistinternal, %{internal_transactions: internal_transactions})
     else
@@ -163,42 +170,95 @@ defmodule BlockScoutWeb.API.RPC.AddressController do
         render(conn, :error, error: "Invalid txhash format")
 
       {:error, :not_found} ->
-        render(conn, :error, error: "No internal transactions found", data: [])
+        render(conn, :error, error: @no_internal_transactions_message, data: [])
 
       {:params, {:error, :results_window_too_large}} ->
         render(conn, :error, error: @results_window_too_large_message, data: nil)
+
+      {:pending, true} ->
+        render(conn, :pending_internal_transaction,
+          message: "Internal transactions for this transaction have not been processed yet",
+          data: []
+        )
     end
   end
+
+  @block_range_not_yet_processed_message "Some internal transactions within this block range have not yet been processed"
 
   def txlistinternal(conn, params, address_param, :address) do
     with {:params, {:ok, options}} <- {:params, optional_params(params)},
          {:format, {:ok, address_hash}} <- to_address_hash(address_param),
          {:address, :ok} <- {:address, Address.check_address_exists(address_hash, @api_true)},
-         {:ok, internal_transactions} <- list_internal_transactions(address_hash, options) do
-      render(conn, :txlistinternal, %{internal_transactions: internal_transactions})
+         {{:ok, internal_transactions}, _, _} <-
+           {list_internal_transactions(address_hash, options), options[:startblock], options[:endblock]} do
+      render_internal_transactions(conn, internal_transactions, options[:startblock], options[:endblock])
     else
       {:format, :error} ->
         render(conn, :error, error: @invalid_address_message)
 
       {_, :not_found} ->
-        render(conn, :error, error: "No internal transactions found", data: [])
+        render(conn, :error, error: @no_internal_transactions_message, data: [])
 
       {:params, {:error, :results_window_too_large}} ->
         render(conn, :error, error: @results_window_too_large_message, data: nil)
+
+      {{:error, :not_found}, start_block_number, end_block_number} ->
+        render_internal_transactions(conn, [], start_block_number, end_block_number)
     end
   end
 
   def txlistinternal(conn, params, :no_param) do
-    with {:params, {:ok, options}} <- {:params, optional_params(params)},
-         {:ok, internal_transactions} <- list_internal_transactions(:all, options) do
-      render(conn, :txlistinternal, %{internal_transactions: internal_transactions})
+    with {:ok, options} <- optional_params(params),
+         {{:ok, internal_transactions}, _, _} <-
+           {list_internal_transactions(:all, options), options[:startblock], options[:endblock]} do
+      render_internal_transactions(conn, internal_transactions, options[:startblock], options[:endblock])
     else
-      {:error, :not_found} ->
-        render(conn, :error, error: "No internal transactions found", data: [])
-
-      {:params, {:error, :results_window_too_large}} ->
+      {:error, :results_window_too_large} ->
         render(conn, :error, error: @results_window_too_large_message, data: nil)
+
+      {{:error, :not_found}, start_block_number, end_block_number} ->
+        render_internal_transactions(conn, [], start_block_number, end_block_number)
     end
+  end
+
+  # With an empty result the pending status is the only useful information the response
+  # carries, so the strict check is kept here: pending blocks at the chain head are not
+  # tolerated (see `blocks_pending_below_head_tolerance?/2`).
+  defp render_internal_transactions(conn, [], start_block_number, end_block_number) do
+    if PendingOperationsHelper.blocks_pending?(start_block_number, end_block_number) do
+      render(conn, :pending_internal_transaction,
+        message: @block_range_not_yet_processed_message,
+        data: []
+      )
+    else
+      render(conn, :error, error: @no_internal_transactions_message, data: [])
+    end
+  end
+
+  defp render_internal_transactions(conn, internal_transactions, start_block_number, end_block_number) do
+    if blocks_pending_below_head_tolerance?(start_block_number, end_block_number) do
+      render(conn, :pending_internal_transaction,
+        message: @block_range_not_yet_processed_message,
+        data: internal_transactions
+      )
+    else
+      render(conn, :txlistinternal, %{internal_transactions: internal_transactions})
+    end
+  end
+
+  # Checks whether internal transactions of any block in the requested range are still
+  # being fetched, ignoring pending blocks at the chain head for ranges reaching the head
+  # (no `endblock`, or an `endblock` at or above the head such as the `99999999` sent by
+  # common Etherscan clients), see `PendingOperationsHelper.head_tolerant_max_block_number/1`.
+  #
+  # The tolerance only applies to responses that return internal transactions: an empty
+  # result and the single-transaction `txlistinternal` variant keep the strict check, since
+  # for them the pending status is the only information about the missing data.
+  defp blocks_pending_below_head_tolerance?(start_block_number, end_block_number) do
+    PendingOperationsHelper.blocks_pending?(
+      start_block_number,
+      PendingOperationsHelper.head_tolerant_max_block_number(end_block_number)
+    )
   end
 
   def tokentx(conn, params) do
@@ -215,6 +275,10 @@ defmodule BlockScoutWeb.API.RPC.AddressController do
 
   def token404tx(conn, params) do
     do_tokentx(conn, params, :erc404)
+  end
+
+  def token7984tx(conn, params) do
+    do_tokentx(conn, params, :erc7984)
   end
 
   defp do_tokentx(conn, params, transfers_type) do

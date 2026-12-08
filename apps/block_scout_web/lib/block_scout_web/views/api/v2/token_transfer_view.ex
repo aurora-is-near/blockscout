@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.TokenTransferView do
   use BlockScoutWeb, :view
 
   alias BlockScoutWeb.API.V2.{Helper, TokenView, TransactionView}
-  alias BlockScoutWeb.Tokens.Helper, as: TokensHelper
   alias Ecto.Association.NotLoaded
   alias Explorer.Chain
+  alias Explorer.Chain.Token.UIMultiplierChange
   alias Explorer.Chain.{TokenTransfer, Transaction}
 
   def render("token_transfer.json", %{token_transfer: nil}) do
@@ -27,8 +28,9 @@ defmodule BlockScoutWeb.API.V2.TokenTransferView do
       }) do
     %{
       "items" =>
-        Enum.map(
-          token_transfers,
+        token_transfers
+        |> UIMultiplierChange.put_ui_multipliers(api?: true)
+        |> Enum.map(
           &render("token_transfer.json", %{
             token_transfer: &1,
             decoded_transaction_input: &1.transaction && decoded_transactions_map[&1.transaction.hash],
@@ -64,13 +66,16 @@ defmodule BlockScoutWeb.API.V2.TokenTransferView do
     }
   end
 
+  # NOTE: Duplicated with `token_instance` reduction in
+  # Explorer.Chain.CsvExport.AdvancedFilter
   @doc """
-    Prepares token transfer total value/id transferred to be returned in the API v2 endpoints.
+  Prepares token transfer total value/id transferred to be returned in the
+  API v2 endpoints.
   """
   @spec prepare_token_transfer_total(TokenTransfer.t()) :: map()
   # credo:disable-for-next-line /Complexity/
   def prepare_token_transfer_total(token_transfer) do
-    case TokensHelper.token_transfer_amount_for_api(token_transfer) do
+    case TokenTransfer.token_transfer_amount_for_api(token_transfer) do
       {:ok, :erc721_instance} ->
         %{
           "token_id" => token_transfer.token_ids && List.first(token_transfer.token_ids),
@@ -100,7 +105,7 @@ defmodule BlockScoutWeb.API.V2.TokenTransferView do
         }
 
       {:ok, value, decimals} ->
-        %{"value" => value, "decimals" => decimals}
+        %{"value" => value, "decimals" => decimals, "ui_multiplier" => token_transfer.ui_multiplier}
 
       _ ->
         nil

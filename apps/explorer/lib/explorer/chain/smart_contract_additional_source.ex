@@ -1,10 +1,9 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.SmartContractAdditionalSource do
   @moduledoc """
   The representation of a verified Smart Contract additional sources.
   It is used when contract is verified with Sourcify utility.
   """
-
-  require Logger
 
   use Explorer.Schema
 

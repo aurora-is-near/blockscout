@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.SearchView do
   use BlockScoutWeb, :view
   use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
@@ -150,6 +151,14 @@ defmodule BlockScoutWeb.API.V2.SearchView do
     %{
       "type" => search_result.type,
       "tac_operation" => search_result.tac_operation,
+      "priority" => search_result.priority
+    }
+  end
+
+  def prepare_search_result(%{type: "pool"} = search_result) do
+    %{
+      "type" => search_result.type,
+      "pool" => search_result.pool,
       "priority" => search_result.priority
     }
   end

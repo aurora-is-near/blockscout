@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V1.VerifiedSmartContractController do
   use BlockScoutWeb, :controller
 
@@ -16,13 +17,7 @@ defmodule BlockScoutWeb.API.V1.VerifiedSmartContractController do
           send_resp(conn, :created, encode(%{status: :success}))
 
         {:error, changeset} ->
-          errors =
-            changeset.errors
-            |> Enum.into(%{}, fn {field, {message, _}} ->
-              {field, message}
-            end)
-
-          send_resp(conn, :unprocessable_entity, encode(errors))
+          send_resp(conn, :unprocessable_entity, encode(format_changeset_errors(changeset)))
       end
     else
       :invalid_address ->
@@ -40,6 +35,13 @@ defmodule BlockScoutWeb.API.V1.VerifiedSmartContractController do
     end
   end
 
+  defp format_changeset_errors(changeset) do
+    changeset.errors
+    |> Enum.into(%{}, fn {field, {message, _}} ->
+      {field, message}
+    end)
+  end
+
   defp validate_address_hash(address_hash) do
     case AddressHash.cast(address_hash) do
       {:ok, hash} -> {:ok, hash}
@@ -48,7 +50,7 @@ defmodule BlockScoutWeb.API.V1.VerifiedSmartContractController do
   end
 
   defp encode(data) do
-    Jason.encode!(data)
+    Utils.JSON.encode!(data)
   end
 
   defp fetch_external_libraries(params) do

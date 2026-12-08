@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.GraphQL do
   @moduledoc """
   The GraphQL context.
@@ -11,7 +12,7 @@ defmodule Explorer.GraphQL do
       where: 3
     ]
 
-  alias Explorer.{Chain, Repo}
+  alias Explorer.{Chain, Helper, Repo}
 
   alias Explorer.Chain.{
     Hash,
@@ -43,11 +44,18 @@ defmodule Explorer.GraphQL do
   Returns an internal transaction for a given transaction hash and index.
   """
   @spec get_internal_transaction(map()) :: {:ok, InternalTransaction.t()} | {:error, String.t()}
-  def get_internal_transaction(%{transaction_hash: _, index: _} = clauses) do
-    if internal_transaction = Repo.replica().get_by(InternalTransaction.where_nonpending_block(), clauses) do
-      {:ok, internal_transaction}
-    else
-      {:error, "Internal transaction not found."}
+  def get_internal_transaction(%{transaction_hash: transaction_hash, index: index}) do
+    InternalTransaction
+    |> InternalTransaction.join_transaction_query()
+    |> where([it], as(:transaction).hash == ^transaction_hash)
+    |> where([it], it.index == ^index)
+    |> InternalTransaction.where_nonpending_operation()
+    |> Repo.replica().one()
+    |> InternalTransaction.preload_transaction(Repo.replica())
+    |> InternalTransaction.preload_addresses([], Repo.replica())
+    |> case do
+      nil -> {:error, "Internal transaction not found."}
+      internal_transaction -> {:ok, internal_transaction}
     end
   end
 
@@ -60,16 +68,11 @@ defmodule Explorer.GraphQL do
   def transaction_to_internal_transactions_query(%Transaction{
         hash: %Hash{byte_count: unquote(Hash.Full.byte_count())} = hash
       }) do
-    query =
-      from(
-        it in InternalTransaction,
-        inner_join: t in assoc(it, :transaction),
-        order_by: [asc: it.index],
-        where: it.transaction_hash == ^hash
-      )
-
-    query
-    |> InternalTransaction.where_nonpending_block()
+    InternalTransaction
+    |> InternalTransaction.join_transaction_query()
+    |> where([it], as(:transaction).hash == ^hash)
+    |> order_by([it], it.index)
+    |> InternalTransaction.where_nonpending_operation()
     |> InternalTransaction.where_is_different_from_parent_transaction()
   end
 
@@ -115,13 +118,17 @@ defmodule Explorer.GraphQL do
 
   Orders token transfers by descending block number.
   """
-  @spec list_token_transfers_query(Hash.t()) :: Ecto.Query.t()
-  def list_token_transfers_query(%Hash{byte_count: unquote(Hash.Address.byte_count())} = token_contract_address_hash) do
+  @spec list_token_transfers_query(Hash.t(), Keyword.t()) :: Ecto.Query.t()
+  def list_token_transfers_query(
+        %Hash{byte_count: unquote(Hash.Address.byte_count())} = token_contract_address_hash,
+        options \\ []
+      ) do
     from(
       tt in TokenTransfer,
       inner_join: t in assoc(tt, :transaction),
       where: tt.token_contract_address_hash == ^token_contract_address_hash,
       order_by: [desc: tt.block_number, desc: tt.log_index]
     )
+    |> Helper.maybe_hide_scam_addresses_for_token_transfers(options)
   end
 end

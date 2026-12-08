@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Block.Reader.General do
   @moduledoc """
   Provides general methods for reading block data from the database.
@@ -18,8 +19,6 @@ defmodule Explorer.Chain.Block.Reader.General do
     Block,
     BlockNumberHelper
   }
-
-  require Logger
 
   @doc """
     Converts a timestamp to its nearest block number.

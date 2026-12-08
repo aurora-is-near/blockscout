@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.Messaging do
   @moduledoc """
   Provides functionality for filtering and handling messaging between Layer 1 (L1) and Layer 2 (L2) in the Arbitrum protocol.
@@ -18,7 +19,6 @@ defmodule Indexer.Fetcher.Arbitrum.Messaging do
   alias Explorer.Chain.Arbitrum.Message
   alias Indexer.Fetcher.Arbitrum.Utils.Db.Messages, as: DbMessages
   alias Indexer.Fetcher.Arbitrum.Utils.Db.Settlement, as: DbSettlement
-  require Logger
 
   @zero_hex_prefix "0x" <> String.duplicate("0", 56)
 

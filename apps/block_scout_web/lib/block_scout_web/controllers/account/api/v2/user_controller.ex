@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.Account.API.V2.UserController do
   alias Explorer.ThirdPartyIntegrations.Auth0
   use BlockScoutWeb, :controller
@@ -8,9 +9,8 @@ defmodule BlockScoutWeb.Account.API.V2.UserController do
 
   import BlockScoutWeb.Chain,
     only: [
-      next_page_params: 3,
-      paging_options: 1,
-      split_list_by_page: 1
+      paginate_list: 3,
+      paging_options: 1
     ]
 
   alias Explorer.Account.Api.Key, as: ApiKey
@@ -48,27 +48,15 @@ defmodule BlockScoutWeb.Account.API.V2.UserController do
          {:identity, %Identity{} = identity} <- {:identity, Identity.find_identity(uid)},
          {:watchlist, %{watchlists: [watchlist | _]}} <-
            {:watchlist, Repo.account_repo().preload(identity, :watchlists)} do
-      results_plus_one = WatchlistAddress.get_watchlist_addresses_by_watchlist_id(watchlist.id, paging_options(params))
+      watchlist_paging_opts = paging_options(params)
+      results_plus_one = WatchlistAddress.get_watchlist_addresses_by_watchlist_id(watchlist.id, watchlist_paging_opts)
 
-      {watchlist_addresses, next_page} = split_list_by_page(results_plus_one)
-
-      next_page_params =
-        next_page |> next_page_params(watchlist_addresses, params)
+      {watchlist_addresses, next_page_params} =
+        paginate_list(results_plus_one, params, watchlist_paging_opts[:paging_options])
 
       watchlist_addresses_prepared =
         Enum.map(watchlist_addresses, fn %WatchlistAddress{} = wa ->
-          balances =
-            Chain.fetch_paginated_last_token_balances(wa.address_hash,
-              paging_options: %PagingOptions{page_size: @token_balances_amount + 1}
-            )
-
-          count = Enum.count(balances)
-          overflow? = count > @token_balances_amount
-
-          fiat_sum =
-            balances
-            |> Enum.take(@token_balances_amount)
-            |> Enum.reduce(Decimal.new(0), fn tb, acc -> Decimal.add(acc, tb.fiat_value || 0) end)
+          {fiat_sum, count, overflow?} = watchlist_token_stats(wa.address_hash)
 
           %WatchlistAddress{
             wa
@@ -86,6 +74,23 @@ defmodule BlockScoutWeb.Account.API.V2.UserController do
         next_page_params: next_page_params
       })
     end
+  end
+
+  defp watchlist_token_stats(address_hash) do
+    balances =
+      Chain.fetch_paginated_last_token_balances(address_hash,
+        paging_options: %PagingOptions{page_size: @token_balances_amount + 1}
+      )
+
+    count = Enum.count(balances)
+    overflow? = count > @token_balances_amount
+
+    fiat_sum =
+      balances
+      |> Enum.take(@token_balances_amount)
+      |> Enum.reduce(Decimal.new(0), fn tb, acc -> Decimal.add(acc, tb.fiat_value || 0) end)
+
+    {fiat_sum, count, overflow?}
   end
 
   def delete_watchlist(conn, %{"id" => watchlist_address_id}) do
@@ -228,11 +233,10 @@ defmodule BlockScoutWeb.Account.API.V2.UserController do
   def tags_address(conn, params) do
     with {:auth, %{id: uid}} <- {:auth, current_user(conn)},
          {:identity, %Identity{} = identity} <- {:identity, Identity.find_identity(uid)} do
-      results_plus_one = TagAddress.get_tags_address_by_identity_id(identity.id, paging_options(params))
+      tags_paging_opts = paging_options(params)
+      results_plus_one = TagAddress.get_tags_address_by_identity_id(identity.id, tags_paging_opts)
 
-      {tags, next_page} = split_list_by_page(results_plus_one)
-
-      next_page_params = next_page |> next_page_params(tags, params)
+      {tags, next_page_params} = paginate_list(results_plus_one, params, tags_paging_opts[:paging_options])
 
       conn
       |> put_status(200)
@@ -287,11 +291,10 @@ defmodule BlockScoutWeb.Account.API.V2.UserController do
   def tags_transaction(conn, params) do
     with {:auth, %{id: uid}} <- {:auth, current_user(conn)},
          {:identity, %Identity{} = identity} <- {:identity, Identity.find_identity(uid)} do
-      results_plus_one = TagTransaction.get_tags_transaction_by_identity_id(identity.id, paging_options(params))
+      tx_tags_paging_opts = paging_options(params)
+      results_plus_one = TagTransaction.get_tags_transaction_by_identity_id(identity.id, tx_tags_paging_opts)
 
-      {tags, next_page} = split_list_by_page(results_plus_one)
-
-      next_page_params = next_page |> next_page_params(tags, params)
+      {tags, next_page_params} = paginate_list(results_plus_one, params, tx_tags_paging_opts[:paging_options])
 
       conn
       |> put_status(200)

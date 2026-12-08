@@ -1,10 +1,12 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.GraphQLTest do
   use Explorer.DataCase
 
   import Explorer.Factory
 
   alias Explorer.{GraphQL, Repo}
-  alias Explorer.Chain.Address
+  alias Explorer.Chain.{Address, InternalTransaction}
+  alias Explorer.Chain.Cache.ScamAddresses
 
   describe "address_to_transactions_query/1" do
     test "with address hash with zero transactions" do
@@ -97,16 +99,16 @@ defmodule Explorer.GraphQLTest do
       internal_transaction =
         insert(:internal_transaction,
           transaction: transaction,
+          transaction_index: transaction.index,
           index: 0,
-          block_hash: transaction.block_hash,
-          block_index: 0
+          block_number: transaction.block_number
         )
 
       clauses = %{transaction_hash: transaction.hash, index: internal_transaction.index}
 
       {:ok, found_internal_transaction} = GraphQL.get_internal_transaction(clauses)
 
-      assert found_internal_transaction.transaction_hash == transaction.hash
+      assert found_internal_transaction.transaction.hash == transaction.hash
       assert found_internal_transaction.index == internal_transaction.index
     end
 
@@ -129,24 +131,25 @@ defmodule Explorer.GraphQLTest do
       internal_transaction =
         insert(:internal_transaction_create,
           transaction: transaction1,
+          transaction_index: transaction1.index,
           index: 0,
-          block_hash: transaction1.block_hash,
-          block_index: 0
+          block_number: transaction1.block_number
         )
 
       insert(:internal_transaction_create,
         transaction: transaction2,
+        transaction_index: transaction2.index,
         index: 0,
-        block_hash: transaction2.block_hash,
-        block_index: 0
+        block_number: transaction2.block_number
       )
 
       [found_internal_transaction] =
         transaction1
         |> GraphQL.transaction_to_internal_transactions_query()
         |> Repo.replica().all()
+        |> InternalTransaction.preload_transaction()
 
-      assert found_internal_transaction.transaction_hash == transaction1.hash
+      assert found_internal_transaction.transaction.hash == transaction1.hash
       assert found_internal_transaction.index == internal_transaction.index
     end
 
@@ -157,28 +160,29 @@ defmodule Explorer.GraphQLTest do
       for index <- 0..2 do
         insert(:internal_transaction_create,
           transaction: transaction1,
+          transaction_index: transaction1.index,
           index: index,
-          block_hash: transaction1.block_hash,
-          block_index: index
+          block_number: transaction1.block_number
         )
       end
 
       insert(:internal_transaction_create,
         transaction: transaction2,
+        transaction_index: transaction2.index,
         index: 0,
-        block_hash: transaction2.block_hash,
-        block_index: 0
+        block_number: transaction2.block_number
       )
 
       found_internal_transactions =
         transaction1
         |> GraphQL.transaction_to_internal_transactions_query()
         |> Repo.replica().all()
+        |> InternalTransaction.preload_transaction()
 
       assert length(found_internal_transactions) == 3
 
       for found_internal_transaction <- found_internal_transactions do
-        assert found_internal_transaction.transaction_hash == transaction1.hash
+        assert found_internal_transaction.transaction.hash == transaction1.hash
       end
     end
 
@@ -187,23 +191,23 @@ defmodule Explorer.GraphQLTest do
 
       insert(:internal_transaction_create,
         transaction: transaction,
+        transaction_index: transaction.index,
         index: 2,
-        block_hash: transaction.block_hash,
-        block_index: 2
+        block_number: transaction.block_number
       )
 
       insert(:internal_transaction_create,
         transaction: transaction,
+        transaction_index: transaction.index,
         index: 0,
-        block_hash: transaction.block_hash,
-        block_index: 0
+        block_number: transaction.block_number
       )
 
       insert(:internal_transaction_create,
         transaction: transaction,
+        transaction_index: transaction.index,
         index: 1,
-        block_hash: transaction.block_hash,
-        block_index: 1
+        block_number: transaction.block_number
       )
 
       found_internal_transactions =
@@ -252,7 +256,7 @@ defmodule Explorer.GraphQLTest do
     end
   end
 
-  describe "list_token_transfers_query/1" do
+  describe "list_token_transfers_query/1,2" do
     test "with token contract address hash with zero token transfers" do
       result =
         :address
@@ -342,6 +346,148 @@ defmodule Explorer.GraphQLTest do
       block_number_order = Enum.map(found_token_transfers, & &1.block_number)
 
       assert block_number_order == Enum.sort(block_number_order, &(&1 >= &2))
+    end
+
+    test "hides scam token transfers when hide_scam_addresses is enabled and show_scam_tokens? is false" do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      token_address = insert(:contract_address)
+      insert(:token, contract_address: token_address)
+      insert(:scam_badge_to_address, address_hash: token_address.hash)
+      transaction = insert(:transaction)
+      insert(:token_transfer, transaction: transaction, token_contract_address: token_address)
+
+      result =
+        token_address.hash
+        |> GraphQL.list_token_transfers_query(show_scam_tokens?: false)
+        |> Repo.replica().all()
+
+      assert result == []
+    end
+
+    test "does not return transfers of a token without a token row when hiding scam tokens" do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      assert ScamAddresses.token_transfers_filter() == :anti_join
+
+      token_address = insert(:contract_address)
+      insert(:token_transfer, transaction: insert(:transaction), token_contract_address: token_address)
+
+      assert token_address.hash
+             |> GraphQL.list_token_transfers_query(show_scam_tokens?: false)
+             |> Repo.replica().all() == []
+    end
+
+    test "shows scam token transfers when show_scam_tokens? is true" do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      token_address = insert(:contract_address)
+      insert(:token, contract_address: token_address)
+      insert(:scam_badge_to_address, address_hash: token_address.hash)
+      transaction = insert(:transaction)
+      token_transfer = insert(:token_transfer, transaction: transaction, token_contract_address: token_address)
+
+      [found_token_transfer] =
+        token_address.hash
+        |> GraphQL.list_token_transfers_query(show_scam_tokens?: true)
+        |> Repo.replica().all()
+
+      assert found_token_transfer.transaction_hash == token_transfer.transaction_hash
+      assert found_token_transfer.log_index == token_transfer.log_index
+    end
+
+    test "shows scam token transfers when hide_scam_addresses is disabled regardless of show_scam_tokens?" do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, false)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      token_address = insert(:contract_address)
+      insert(:token, contract_address: token_address)
+      insert(:scam_badge_to_address, address_hash: token_address.hash)
+      transaction = insert(:transaction)
+      token_transfer = insert(:token_transfer, transaction: transaction, token_contract_address: token_address)
+
+      [found_token_transfer] =
+        token_address.hash
+        |> GraphQL.list_token_transfers_query(show_scam_tokens?: false)
+        |> Repo.replica().all()
+
+      assert found_token_transfer.transaction_hash == token_transfer.transaction_hash
+      assert found_token_transfer.log_index == token_transfer.log_index
+    end
+  end
+
+  describe "list_token_transfers_query/2 with the NOT EXISTS scam filter" do
+    setup do
+      init_value = Application.get_env(:block_scout_web, :hide_scam_addresses)
+      Application.put_env(:block_scout_web, :hide_scam_addresses, true)
+      on_exit(fn -> Application.put_env(:block_scout_web, :hide_scam_addresses, init_value) end)
+
+      scam_token_address = insert(:contract_address)
+      insert(:token, contract_address: scam_token_address)
+      insert(:scam_badge_to_address, address_hash: scam_token_address.hash)
+      insert(:token_transfer, transaction: insert(:transaction), token_contract_address: scam_token_address)
+
+      token_address = insert(:contract_address)
+      insert(:token, contract_address: token_address)
+      token_transfer = insert(:token_transfer, transaction: insert(:transaction), token_contract_address: token_address)
+
+      # With more scam addresses than tokens PostgreSQL expects no token to
+      # survive the anti-join, which is what makes the cache pick NOT EXISTS.
+      insert_list(10, :scam_badge_to_address)
+      Repo.query!("ANALYZE tokens")
+      Repo.query!("ANALYZE scam_address_badge_mappings")
+
+      start_supervised!(ScamAddresses)
+      ScamAddresses.reload()
+
+      assert ScamAddresses.token_transfers_filter() == :not_exists
+
+      %{scam_token_address: scam_token_address, token_address: token_address, token_transfer: token_transfer}
+    end
+
+    test "hides scam token transfers", %{
+      scam_token_address: scam_token_address,
+      token_address: token_address,
+      token_transfer: token_transfer
+    } do
+      assert scam_token_address.hash
+             |> GraphQL.list_token_transfers_query(show_scam_tokens?: false)
+             |> Repo.replica().all() == []
+
+      assert [found_token_transfer] =
+               token_address.hash
+               |> GraphQL.list_token_transfers_query(show_scam_tokens?: false)
+               |> Repo.replica().all()
+
+      assert found_token_transfer.transaction_hash == token_transfer.transaction_hash
+      assert found_token_transfer.log_index == token_transfer.log_index
+    end
+
+    # The anti-join drops such transfers through its inner join with the token
+    # table, and the result must not depend on which form the cache picked.
+    test "does not return transfers of a token without a token row" do
+      token_address = insert(:contract_address)
+      insert(:token_transfer, transaction: insert(:transaction), token_contract_address: token_address)
+
+      assert token_address.hash
+             |> GraphQL.list_token_transfers_query(show_scam_tokens?: false)
+             |> Repo.replica().all() == []
+    end
+
+    test "keeps OFFSET 0 in the filter", %{token_address: token_address} do
+      {sql, _params} =
+        Repo.to_sql(:all, GraphQL.list_token_transfers_query(token_address.hash, show_scam_tokens?: false))
+
+      # Without OFFSET 0 PostgreSQL turns the subquery back into the anti-join
+      # whose estimate the NOT EXISTS filter is there to avoid.
+      assert sql =~ ~r/NOT EXISTS \(SELECT .* OFFSET 0\)/
     end
   end
 end

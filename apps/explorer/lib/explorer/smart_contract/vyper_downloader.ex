@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.SmartContract.VyperDownloader do
   @moduledoc """
   Checks to see if the requested Vyper compiler version exists, and if not it
@@ -100,7 +101,7 @@ defmodule Explorer.SmartContract.VyperDownloader do
       releases_path
       |> HttpClient.get!([], timeout: 60_000, recv_timeout: 60_000)
       |> Map.get(:body)
-      |> Jason.decode!()
+      |> Utils.JSON.decode!()
 
     release =
       releases_body

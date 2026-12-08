@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Validator.MetadataRetriever do
   @moduledoc """
   Consults the configured smart contracts to fetch the validators' metadata
@@ -5,6 +6,7 @@ defmodule Explorer.Validator.MetadataRetriever do
 
   alias Explorer.SmartContract.Reader
 
+  @spec fetch_data() :: [%{address_hash: String.t(), primary: true, name: String.t(), metadata: map()}]
   def fetch_data do
     fetch_validators_list()
     |> Enum.map(fn validator ->
@@ -15,6 +17,7 @@ defmodule Explorer.Validator.MetadataRetriever do
     end)
   end
 
+  @spec fetch_validators_list() :: [String.t()]
   def fetch_validators_list do
     validators_contract_address = config(:validators_contract_address)
 
@@ -93,6 +96,6 @@ defmodule Explorer.Validator.MetadataRetriever do
     :explorer
     |> Application.app_dir("priv/contracts_abi/poa/#{file_name}")
     |> File.read!()
-    |> Jason.decode!()
+    |> Utils.JSON.decode!()
   end
 end

@@ -1,22 +1,23 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.TransactionController do
   use BlockScoutWeb, :controller
 
   use Utils.CompileTimeEnvHelper,
     chain_identity: [:explorer, :chain_identity]
 
+  use Utils.RuntimeEnvHelper, chain_type: [:explorer, :chain_type]
   use OpenApiSpex.ControllerSpecs
 
   import BlockScoutWeb.Account.AuthController, only: [current_user: 1]
 
   import BlockScoutWeb.Chain,
     only: [
-      next_page_params: 3,
-      next_page_params: 4,
-      next_page_params: 5,
+      next_page_params_for_state_changes: 3,
+      paginate_list: 3,
+      paginate_list: 4,
       put_key_value_to_paging_options: 3,
       token_transfers_next_page_params: 3,
       paging_options: 1,
-      split_list_by_page: 1,
       fetch_scam_token_toggle: 2,
       transaction_to_internal_transactions: 2
     ]
@@ -30,10 +31,12 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
       type_filter_options: 1
     ]
 
-  import Explorer.MicroserviceInterfaces.BENS, only: [maybe_preload_ens: 1, maybe_preload_ens_to_transaction: 1]
-
-  import Explorer.MicroserviceInterfaces.Metadata,
-    only: [maybe_preload_metadata: 1, maybe_preload_metadata_to_transaction: 1]
+  import Explorer.Chain.Address.MetadataPreloader,
+    only: [
+      maybe_preload_ens_and_metadata: 1,
+      maybe_preload_ens_and_metadata: 2,
+      maybe_preload_selected_meta: 2
+    ]
 
   import Explorer.Chain.Address.Reputation, only: [reputation_association: 0]
 
@@ -45,18 +48,25 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   require Logger
 
   alias BlockScoutWeb.AccessHelper
-  alias BlockScoutWeb.API.V2.{BlobView, Ethereum.DepositController, Ethereum.DepositView}
+
+  alias BlockScoutWeb.API.V2.{
+    BlobView,
+    Ethereum.DepositController,
+    Ethereum.DepositView,
+    InternalTransactionsPendingStatusHelper
+  }
+
   alias BlockScoutWeb.MicroserviceInterfaces.TransactionInterpretation, as: TransactionInterpretationService
   alias BlockScoutWeb.Models.TransactionStateHelper
   alias BlockScoutWeb.Schemas.API.V2.ErrorResponses.{ForbiddenResponse, NotFoundResponse}
+  alias Explorer.Account.WatchlistAddress
   alias Explorer.{Chain, PagingOptions, Repo}
   alias Explorer.Chain.Arbitrum.Reader.API.Settlement, as: ArbitrumSettlementReader
   alias Explorer.Chain.Beacon.Deposit, as: BeaconDeposit
   alias Explorer.Chain.Beacon.Reader, as: BeaconReader
   alias Explorer.Chain.Cache.Counters.{NewPendingTransactionsCount, Transactions24hCount}
-  alias Explorer.Chain.{Hash, Transaction}
+  alias Explorer.Chain.{FheOperation, Hash, SmartContract, Transaction}
   alias Explorer.Chain.Optimism.TransactionBatch, as: OptimismTransactionBatch
-  alias Explorer.Chain.PolygonZkevm.Reader, as: PolygonZkevmReader
   alias Explorer.Chain.Scroll.Reader, as: ScrollReader
   alias Explorer.Chain.Token.Instance
   alias Explorer.Chain.ZkSync.Reader, as: ZkSyncReader
@@ -85,55 +95,68 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   end
 
   # TODO might be redundant to preload blob fields in some of the endpoints
-  @transaction_necessity_by_association %{
-                                          :block => :optional,
-                                          [
-                                            created_contract_address: [
-                                              :scam_badge,
-                                              :names,
-                                              :token,
-                                              :smart_contract,
-                                              proxy_implementations_association()
-                                            ]
-                                          ] => :optional,
-                                          [
-                                            from_address: [
-                                              :scam_badge,
-                                              :names,
-                                              :smart_contract,
-                                              proxy_implementations_association()
-                                            ]
-                                          ] => :optional,
-                                          [
-                                            to_address: [
-                                              :scam_badge,
-                                              :names,
-                                              :smart_contract,
-                                              proxy_implementations_association()
-                                            ]
-                                          ] => :optional
-                                        }
+  # Address-info preloads for the transaction participants (from/to/created and
+  # token transfer addresses) are intentionally absent here: the `transaction`
+  # action loads them all in a single deduplicated pass via
+  # `Chain.preload_transaction_participants/3`, and the list actions via
+  # `Chain.preload_address_participants/4`.
+  @transaction_necessity_by_association %{:block => :optional}
                                         |> Map.merge(@chain_type_transaction_necessity_by_association)
 
+  @transaction_participants_necessity_by_association %{
+    :scam_badge => :optional,
+    :names => :optional,
+    :token => :optional,
+    SmartContract.association_without_abi() => :optional,
+    proxy_implementations_association() => :optional
+  }
+
+  # The same associations for an item of a transaction *list*, where nothing
+  # renders the contract source, so the smart contract itself is not loaded.
+  # `:token` stays: `TransactionView.transaction_types/3` reports
+  # `token_creation` off `created_contract_address.token`.
+  @transaction_list_participant_necessity_by_association %{
+    :scam_badge => :optional,
+    :names => :optional,
+    :token => :optional,
+    proxy_implementations_association() => :optional
+  }
+
+  @transaction_address_fields [
+    {:from_address_hash, :from_address},
+    {:to_address_hash, :to_address},
+    {:created_contract_address_hash, :created_contract_address}
+  ]
+
   @token_transfers_necessity_by_association %{
-    [from_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()]] => :optional,
-    [to_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()]] => :optional,
     [token: reputation_association()] => :optional
   }
 
+  @token_transfer_participant_necessity_by_association %{
+    :scam_badge => :optional,
+    :names => :optional,
+    SmartContract.association_without_abi() => :optional,
+    proxy_implementations_association() => :optional
+  }
+
+  @token_transfer_address_fields [
+    {:from_address_hash, :from_address},
+    {:to_address_hash, :to_address}
+  ]
+
+  # Transfer from/to address preloads are handled by
+  # `Chain.preload_transaction_participants/3`, see
+  # `@transaction_participants_necessity_by_association`.
   @token_transfers_in_transaction_necessity_by_association %{
-    [from_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()]] => :optional,
-    [to_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()]] => :optional,
     [token: reputation_association()] => :optional
   }
 
-  @internal_transaction_necessity_by_association [
-    necessity_by_association: %{
-      [created_contract_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()]] =>
-        :optional,
-      [from_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()]] => :optional,
-      [to_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()]] => :optional
-    }
+  @internal_transaction_address_preloads [
+    address_preloads: [
+      created_contract_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()],
+      from_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()],
+      to_address: [:scam_badge, :names, :smart_contract, proxy_implementations_association()]
+    ]
   ]
 
   @api_true [api?: true]
@@ -153,42 +176,47 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   """
   @spec transaction(Plug.Conn.t(), map()) :: Plug.Conn.t() | {atom(), any()}
   def transaction(conn, %{transaction_hash_param: transaction_hash_string} = params) do
-    necessity_by_association_with_actions =
-      @transaction_necessity_by_association
-      |> Map.put(:transaction_actions, :optional)
-      |> Map.put(:signed_authorizations, :optional)
-
+    # `signed_authorizations` are not part of the necessity map on purpose: only
+    # EIP-7702 (type 4) transactions have any, so they are preloaded below via
+    # `Transaction.preload_signed_authorizations/2` once the type is known.
     necessity_by_association =
       case Application.get_env(:explorer, :chain_type) do
-        :polygon_zkevm ->
-          necessity_by_association_with_actions
-          |> Map.put(:zkevm_batch, :optional)
-          |> Map.put(:zkevm_sequence_transaction, :optional)
-          |> Map.put(:zkevm_verify_transaction, :optional)
-
         :zksync ->
-          necessity_by_association_with_actions
+          @transaction_necessity_by_association
           |> Map.put(:zksync_batch, :optional)
           |> Map.put(:zksync_commit_transaction, :optional)
           |> Map.put(:zksync_prove_transaction, :optional)
           |> Map.put(:zksync_execute_transaction, :optional)
 
         :arbitrum ->
-          necessity_by_association_with_actions
+          @transaction_necessity_by_association
           |> Map.put(:arbitrum_batch, :optional)
           |> Map.put(:arbitrum_commitment_transaction, :optional)
-          |> Map.put(:arbitrum_confirmation_transaction, :optional)
           |> Map.put(:arbitrum_message_to_l2, :optional)
           |> Map.put(:arbitrum_message_from_l2, :optional)
 
         :suave ->
-          necessity_by_association_with_actions
+          @transaction_necessity_by_association
           |> Map.put(:logs, :optional)
           |> Map.put([execution_node: :names], :optional)
           |> Map.put([wrapped_to_address: :names], :optional)
 
+        :eden ->
+          Map.put(
+            @transaction_necessity_by_association,
+            [
+              fee_payer_address: [
+                :scam_badge,
+                :names,
+                :smart_contract,
+                proxy_implementations_association()
+              ]
+            ],
+            :optional
+          )
+
         _ ->
-          necessity_by_association_with_actions
+          @transaction_necessity_by_association
       end
 
     options =
@@ -196,11 +224,18 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
       |> Keyword.merge(@api_true)
 
     with {:ok, transaction, _transaction_hash} <- validate_transaction(transaction_hash_string, params, options),
+         preloaded <- Transaction.preload_signed_authorizations(transaction, @api_true),
          preloaded <-
            Chain.preload_token_transfers(
-             transaction,
+             preloaded,
              @token_transfers_in_transaction_necessity_by_association,
              @api_true |> fetch_scam_token_toggle(conn)
+           ),
+         preloaded <-
+           Chain.preload_transaction_participants(
+             preloaded,
+             @transaction_participants_necessity_by_association,
+             @api_true
            ) do
       conn
       |> put_status(200)
@@ -208,11 +243,37 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
         transaction:
           preloaded
           |> Instance.preload_nft(@api_true)
-          |> maybe_preload_ens_to_transaction()
-          |> maybe_preload_metadata_to_transaction()
+          |> maybe_preload_ens_and_metadata()
+          |> with_chain_type_virtual_fields()
       })
     end
   end
+
+  # Fills the virtual fields of the transaction that depend on the chain type.
+  #
+  # For Arbitrum, the field `arbitrum_confirmation_transaction` gets the parent
+  # chain transaction that confirms the block of the transaction. A pending
+  # transaction has no block, so the field gets `nil`. The confirmation is not an
+  # association of the transaction, so the controller reads it after the main
+  # query.
+  @spec with_chain_type_virtual_fields(Transaction.t()) :: Transaction.t()
+  defp with_chain_type_virtual_fields(transaction) do
+    do_with_chain_type_virtual_fields(transaction, chain_type())
+  end
+
+  defp do_with_chain_type_virtual_fields(%Transaction{block_number: nil} = transaction, :arbitrum) do
+    Map.put(transaction, :arbitrum_confirmation_transaction, nil)
+  end
+
+  defp do_with_chain_type_virtual_fields(%Transaction{block_number: block_number} = transaction, :arbitrum) do
+    Map.put(
+      transaction,
+      :arbitrum_confirmation_transaction,
+      ArbitrumSettlementReader.confirmation_transaction_for_rollup_block(block_number)
+    )
+  end
+
+  defp do_with_chain_type_virtual_fields(transaction, _chain_type), do: transaction
 
   operation :transactions,
     summary: "List blockchain transactions with filtering options for status, type, and method",
@@ -220,16 +281,15 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
     parameters:
       base_params() ++
         [transaction_filter_param(), transaction_type_param()] ++
-        define_paging_params(["block_number", "index", "items_count", "hash", "inserted_at"]),
+        define_paging_params(["block_number", "index", "hash", "inserted_at"]),
     responses: [
       ok:
         {"List of transactions with pagination information.", "application/json",
          paginated_response(
-           items: Schemas.Transaction.Response,
+           items: Schemas.Transaction,
            next_page_params_example: %{
              "block_number" => 23_532_302,
-             "index" => 375,
-             "items_count" => 50
+             "index" => 375
            }
          )},
       unprocessable_entity: JsonErrorResponse.response()
@@ -253,58 +313,32 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
 
     transactions_plus_one = Chain.recent_transactions(full_options, filter_options)
 
-    {transactions, next_page} = split_list_by_page(transactions_plus_one)
-
-    next_page_params = next_page |> next_page_params(transactions, params)
+    {transactions, next_page_params} = paginate_list(transactions_plus_one, params, full_options[:paging_options])
 
     conn
     |> put_status(200)
     |> render(:transactions, %{
-      transactions: transactions |> maybe_preload_ens() |> maybe_preload_metadata(),
+      transactions: transactions |> preload_transaction_list_participants(),
       next_page_params: next_page_params
     })
   end
 
-  operation :polygon_zkevm_batch,
-    summary: "List L2 transactions in a Polygon ZkEVM batch",
-    description: "Retrieves L2 transactions bound to a specific Polygon ZkEVM batch number.",
-    parameters: [batch_number_param() | base_params()],
-    responses: [
-      ok:
-        {"Polygon ZkEVM batch transactions.", "application/json",
-         %Schema{
-           type: :object,
-           properties: %{
-             items: %Schema{type: :array, items: Schemas.Transaction.Response}
-           },
-           nullable: false,
-           additionalProperties: false
-         }},
-      unprocessable_entity: JsonErrorResponse.response()
-    ]
-
-  @doc """
-    Function to handle GET requests to `/api/v2/transactions/zkevm-batch/:batch_number` endpoint.
-    It renders the list of L2 transactions bound to the specified batch.
-  """
-  @spec polygon_zkevm_batch(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def polygon_zkevm_batch(conn, %{batch_number_param: batch_number} = _params) do
-    options =
-      [necessity_by_association: @transaction_necessity_by_association]
-      |> Keyword.merge(@api_true)
-
-    transactions =
-      batch_number
-      |> PolygonZkevmReader.batch_transactions(@api_true)
-      |> Enum.map(fn transaction -> transaction.hash end)
-      |> Chain.hashes_to_transactions(options)
-
-    conn
-    |> put_status(200)
-    |> render(:transactions, %{
-      transactions: transactions |> maybe_preload_ens() |> maybe_preload_metadata(),
-      items: true
-    })
+  # Loads the address info of every `from`/`to`/`created_contract` participant on
+  # the page in one pass, deduplicating addresses shared between items and
+  # between roles of the same item. Preloading it per role through
+  # `necessity_by_association` instead repeats the `address_names`, scam badge
+  # and proxy implementation queries once per role.
+  #
+  # Runs before `maybe_preload_ens_and_metadata/2`, which writes ENS and metadata
+  # into the very address structs assigned here.
+  defp preload_transaction_list_participants(transactions) do
+    transactions
+    |> Chain.preload_address_participants(
+      @transaction_address_fields,
+      @transaction_list_participant_necessity_by_association,
+      @api_true
+    )
+    |> maybe_preload_ens_and_metadata(:transactions)
   end
 
   operation :zksync_batch,
@@ -312,16 +346,15 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
     description: "Retrieves L2 transactions bound to a specific ZkSync batch number.",
     parameters:
       base_params() ++
-        [batch_number_param()] ++ define_paging_params(["block_number", "index", "items_count"]),
+        [batch_number_param()] ++ define_paging_params(["block_number", "index"]),
     responses: [
       ok:
         {"ZkSync batch transactions.", "application/json",
          paginated_response(
-           items: Schemas.Transaction.Response,
+           items: Schemas.Transaction,
            next_page_params_example: %{
              "block_number" => 65_361_291,
-             "index" => 1,
-             "items_count" => 50
+             "index" => 1
            }
          )},
       unprocessable_entity: JsonErrorResponse.response()
@@ -341,16 +374,15 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
     description: "Retrieves L2 transactions bound to a specific Arbitrum batch number.",
     parameters:
       base_params() ++
-        [batch_number_param()] ++ define_paging_params(["block_number", "index", "items_count"]),
+        [batch_number_param()] ++ define_paging_params(["block_number", "index"]),
     responses: [
       ok:
         {"Arbitrum batch transactions.", "application/json",
          paginated_response(
-           items: Schemas.Transaction.Response,
+           items: Schemas.Transaction,
            next_page_params_example: %{
              "block_number" => 391_483_842,
-             "index" => 0,
-             "items_count" => 50
+             "index" => 0
            }
          )},
       unprocessable_entity: JsonErrorResponse.response()
@@ -411,16 +443,15 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
     description: "Retrieves L2 transactions bound to a specific Optimism batch number.",
     parameters:
       base_params() ++
-        [batch_number_param()] ++ define_paging_params(["block_number", "index", "items_count"]),
+        [batch_number_param()] ++ define_paging_params(["block_number", "index"]),
     responses: [
       ok:
         {"Optimism batch transactions.", "application/json",
          paginated_response(
-           items: Schemas.Transaction.Response,
+           items: Schemas.Transaction,
            next_page_params_example: %{
              "block_number" => 142_678_440,
-             "index" => 5,
-             "items_count" => 50
+             "index" => 5
            }
          )},
       unprocessable_entity: JsonErrorResponse.response()
@@ -443,16 +474,15 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
     description: "Retrieves L2 transactions bound to a specific Scroll batch number.",
     parameters:
       base_params() ++
-        [batch_number_param()] ++ define_paging_params(["block_number", "index", "items_count"]),
+        [batch_number_param()] ++ define_paging_params(["block_number", "index"]),
     responses: [
       ok:
         {"Scroll batch transactions.", "application/json",
          paginated_response(
-           items: Schemas.Transaction.Response,
+           items: Schemas.Transaction,
            next_page_params_example: %{
              "block_number" => 14_127_868,
-             "index" => 0,
-             "items_count" => 50
+             "index" => 0
            }
          )},
       unprocessable_entity: JsonErrorResponse.response()
@@ -511,13 +541,13 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
         |> Repo.replica().all()
       end
 
-    {transactions, next_page} = split_list_by_page(transactions_plus_one)
-    next_page_params = next_page |> next_page_params(transactions, params)
+    {transactions, next_page_params} =
+      paginate_list(transactions_plus_one, params, paging_options(params)[:paging_options])
 
     conn
     |> put_status(200)
     |> render(:transactions, %{
-      transactions: transactions |> maybe_preload_ens() |> maybe_preload_metadata(),
+      transactions: transactions |> preload_transaction_list_participants(),
       next_page_params: next_page_params
     })
   end
@@ -555,13 +585,12 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
       |> Enum.map(fn transaction -> transaction.transaction_hash end)
       |> Chain.hashes_to_transactions(full_options)
 
-    {transactions, next_page} = split_list_by_page(transactions_plus_one)
-    next_page_params = next_page |> next_page_params(transactions, params)
+    {transactions, next_page_params} = paginate_list(transactions_plus_one, params, full_options[:paging_options])
 
     conn
     |> put_status(200)
     |> render(:transactions, %{
-      transactions: transactions |> maybe_preload_ens() |> maybe_preload_metadata(),
+      transactions: transactions |> preload_transaction_list_participants(),
       next_page_params: next_page_params
     })
   end
@@ -569,24 +598,22 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   operation :execution_node,
     summary: "List transactions executed on a specific execution node",
     description: "Retrieves transactions that were executed on the specified execution node.",
-    parameters:
-      [execution_node_hash_param() | base_params()] ++ define_paging_params(["block_number", "index", "items_count"]),
+    parameters: [execution_node_hash_param() | base_params()] ++ define_paging_params(["block_number", "index"]),
     responses: [
       ok:
         {"List of transactions.", "application/json",
          paginated_response(
-           items: Schemas.Transaction.Response,
+           items: Schemas.Transaction,
            next_page_params_example: %{
              "block_number" => 14_127_868,
-             "index" => 0,
-             "items_count" => 50
+             "index" => 0
            }
          )},
       unprocessable_entity: JsonErrorResponse.response()
     ]
 
   @doc """
-    Function to handle GET requests to `/api/v2/transactions/:execution_node_hash_param/execution-node` endpoint.
+    Function to handle GET requests to `/api/v2/transactions/execution-node/:execution_node_hash_param` endpoint.
     It renders the list of transactions that were executed on the specified execution node.
   """
   @spec execution_node(Plug.Conn.t(), map()) :: Plug.Conn.t() | {atom(), any()}
@@ -599,16 +626,12 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
 
       transactions_plus_one = Chain.execution_node_to_transactions(execution_node_hash, full_options)
 
-      {transactions, next_page} = split_list_by_page(transactions_plus_one)
-
-      next_page_params =
-        next_page
-        |> next_page_params(transactions, params)
+      {transactions, next_page_params} = paginate_list(transactions_plus_one, params, full_options[:paging_options])
 
       conn
       |> put_status(200)
       |> render(:transactions, %{
-        transactions: transactions |> maybe_preload_ens() |> maybe_preload_metadata(),
+        transactions: transactions |> preload_transaction_list_participants(),
         next_page_params: next_page_params
       })
     end
@@ -631,23 +654,27 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   @spec raw_trace(Plug.Conn.t(), map()) :: Plug.Conn.t() | {atom(), any()}
   def raw_trace(conn, %{transaction_hash_param: transaction_hash_string} = params) do
     with {:ok, transaction, _transaction_hash} <- validate_transaction(transaction_hash_string, params) do
-      if is_nil(transaction.block_number) do
-        conn
-        |> put_status(200)
-        |> render(:raw_trace, %{internal_transactions: []})
-      else
-        FirstTraceOnDemand.maybe_trigger_fetch(transaction, @api_true)
+      render_raw_trace_response(conn, transaction)
+    end
+  end
 
-        case Chain.fetch_transaction_raw_traces(transaction) do
-          {:ok, raw_traces} ->
-            conn
-            |> put_status(200)
-            |> render(:raw_trace, %{raw_traces: raw_traces})
+  defp render_raw_trace_response(conn, transaction) do
+    if is_nil(transaction.block_number) do
+      conn
+      |> put_status(200)
+      |> render(:raw_trace, %{internal_transactions: []})
+    else
+      FirstTraceOnDemand.maybe_trigger_fetch(transaction, @api_true)
 
-          {:error, error} ->
-            Logger.error("Raw trace fetching failed: #{inspect(error)}")
-            {500, "Error while raw trace fetching"}
-        end
+      case Chain.fetch_transaction_raw_traces(transaction) do
+        {:ok, raw_traces} ->
+          conn
+          |> put_status(200)
+          |> render(:raw_trace, %{raw_traces: raw_traces})
+
+        {:error, error} ->
+          Logger.error("Raw trace fetching failed: #{inspect(error)}")
+          {500, "Error while raw trace fetching"}
       end
     end
   end
@@ -702,17 +729,21 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
         |> Chain.flat_1155_batch_token_transfers()
         |> Chain.paginate_1155_batch_token_transfers(paging_options)
 
-      {token_transfers, next_page} = split_list_by_page(results)
-
-      next_page_params =
-        next_page
-        |> token_transfers_next_page_params(token_transfers, params)
+      {token_transfers, next_page_params} =
+        token_transfers_next_page_params(results, params, full_options[:paging_options])
 
       conn
       |> put_status(200)
       |> render(:token_transfers, %{
         token_transfers:
-          token_transfers |> Instance.preload_nft(@api_true) |> maybe_preload_ens() |> maybe_preload_metadata(),
+          token_transfers
+          |> Chain.preload_address_participants(
+            @token_transfer_address_fields,
+            @token_transfer_participant_necessity_by_association,
+            @api_true
+          )
+          |> Instance.preload_nft(@api_true)
+          |> maybe_preload_ens_and_metadata(:token_transfers),
         next_page_params: next_page_params
       })
     end
@@ -724,17 +755,18 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
       "Retrieves internal transactions generated during the execution of a specific transaction. Useful for analyzing contract interactions and debugging failed transactions.",
     parameters:
       [transaction_hash_param() | base_params()] ++
-        define_paging_params(["index", "block_number", "transaction_index", "items_count"]),
+        [include_zero_value_param()] ++
+        define_paging_params(["index", "block_number", "transaction_index"]),
     responses: [
       ok:
         {"Internal transactions for the specified transaction, with pagination.", "application/json",
          paginated_response(
            items: Schemas.InternalTransaction,
+           include_pending_status?: true,
            next_page_params_example: %{
              "index" => 50,
              "block_number" => 22_133_247,
-             "transaction_index" => 68,
-             "items_count" => 50
+             "transaction_index" => 68
            }
          )},
       not_found: NotFoundResponse.response(),
@@ -748,23 +780,29 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   def internal_transactions(conn, %{transaction_hash_param: transaction_hash_string} = params) do
     with {:ok, transaction, _transaction_hash} <- validate_transaction(transaction_hash_string, params) do
       full_options =
-        @internal_transaction_necessity_by_association
+        @internal_transaction_address_preloads
         |> Keyword.merge(paging_options(params))
         |> Keyword.merge(@api_true)
+        |> Keyword.put(:include_zero_value, Map.get(params, :include_zero_value, true))
 
       internal_transactions_plus_one = transaction_to_internal_transactions(transaction, full_options)
 
-      {internal_transactions, next_page} = split_list_by_page(internal_transactions_plus_one)
+      {internal_transactions, next_page_params} =
+        paginate_list(internal_transactions_plus_one, params, full_options[:paging_options])
 
-      next_page_params =
-        next_page
-        |> next_page_params(internal_transactions, params)
+      pending_status? =
+        InternalTransactionsPendingStatusHelper.transaction_internal_transactions_pending?(
+          internal_transactions,
+          transaction.hash,
+          transaction.block_number
+        )
 
       conn
       |> put_status(200)
       |> render(:internal_transactions, %{
-        internal_transactions: internal_transactions |> maybe_preload_ens() |> maybe_preload_metadata(),
-        next_page_params: next_page_params
+        internal_transactions: internal_transactions |> maybe_preload_ens_and_metadata(),
+        next_page_params: next_page_params,
+        pending_status?: pending_status?
       })
     end
   end
@@ -775,7 +813,7 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
       "Retrieves event logs emitted during the execution of a specific transaction. Logs contain information about contract events and state changes.",
     parameters:
       [transaction_hash_param() | base_params()] ++
-        define_paging_params(["index", "block_number", "items_count"]),
+        define_paging_params(["index", "block_number"]),
     responses: [
       ok:
         {"Event logs for the specified transaction, with pagination.", "application/json",
@@ -783,8 +821,7 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
            items: Schemas.Log,
            next_page_params_example: %{
              "index" => 124,
-             "block_number" => 21_925_703,
-             "items_count" => 50
+             "block_number" => 21_925_703
            }
          )},
       not_found: NotFoundResponse.response(),
@@ -796,29 +833,28 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   """
   @spec logs(Plug.Conn.t(), map()) :: Plug.Conn.t() | {atom(), any()}
   def logs(conn, %{transaction_hash_param: transaction_hash_string} = params) do
-    with {:ok, _transaction, transaction_hash} <- validate_transaction(transaction_hash_string, params) do
+    with {:ok, transaction, transaction_hash} <- validate_transaction(transaction_hash_string, params) do
       full_options =
         [
           necessity_by_association: %{
-            [address: [:names, :smart_contract, proxy_implementations_smart_contracts_association()]] => :optional
-          }
+            :block => :optional
+          },
+          address_preloads: [:names, :smart_contract, proxy_implementations_smart_contracts_association()],
+          transaction_preloads: [to_address: [:smart_contract, proxy_implementations_smart_contracts_association()]]
         ]
         |> Keyword.merge(paging_options(params))
         |> Keyword.merge(@api_true)
 
       logs_plus_one = Chain.transaction_to_logs(transaction_hash, full_options)
 
-      {logs, next_page} = split_list_by_page(logs_plus_one)
-
-      next_page_params =
-        next_page
-        |> next_page_params(logs, params)
+      {logs, next_page_params} = paginate_list(logs_plus_one, params, full_options[:paging_options])
 
       conn
       |> put_status(200)
       |> render(:logs, %{
+        transaction: transaction,
         transaction_hash: transaction_hash,
-        logs: logs |> maybe_preload_ens() |> maybe_preload_metadata(),
+        logs: logs |> maybe_preload_ens_and_metadata(),
         next_page_params: next_page_params
       })
     end
@@ -827,8 +863,7 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   operation :state_changes,
     summary: "Get on-chain state changes caused by a specific transaction",
     description: "Retrieves state changes (balance changes, token transfers) caused by a specific transaction.",
-    parameters:
-      [transaction_hash_param() | base_params()] ++ define_state_changes_paging_params(["state_changes", "items_count"]),
+    parameters: [transaction_hash_param() | base_params()] ++ define_paging_params(["state_changes_count"]),
     responses: [
       ok: {
         "State changes caused by the specified transaction, with pagination.",
@@ -836,8 +871,7 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
         paginated_response(
           items: Schemas.Transaction.StateChange,
           next_page_params_example: %{
-            "state_changes" => nil,
-            "items_count" => 50
+            "state_changes_count" => 50
           }
         )
       },
@@ -845,26 +879,70 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
       unprocessable_entity: JsonErrorResponse.response()
     ]
 
+  operation :fhe_operations,
+    summary: "List FHE operations for a specific transaction",
+    description:
+      "Retrieves Fully Homomorphic Encryption (FHE) operations parsed from transaction logs. Includes operation details, HCU (Homomorphic Compute Unit) costs, operation types, and related metadata.",
+    parameters: [transaction_hash_param() | base_params()],
+    responses: [
+      ok:
+        {"FHE operations for the specified transaction with transaction-level metrics.", "application/json",
+         Schemas.FheOperationsResponse},
+      not_found: NotFoundResponse.response(),
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
+  @doc """
+  Lists FHE operations for a specific transaction.
+
+  Retrieves Fully Homomorphic Encryption (FHE) operations parsed from transaction
+  logs. Returns operation details, HCU (Homomorphic Compute Unit) costs, operation
+  types, and transaction-level metrics (total HCU, max depth, operation count).
+
+  ## Parameters
+  - `conn` - The Plug.Conn.
+  - `params` - Map containing `:transaction_hash_param` (transaction hash string).
+
+  ## Returns
+  - `Plug.Conn.t()` with 200 and JSON body on success.
+  - `{atom(), any()}` error tuple on validation failure (e.g. invalid hash).
+  """
+  @spec fhe_operations(Plug.Conn.t(), map()) :: Plug.Conn.t() | {atom(), any()}
+  def fhe_operations(conn, %{transaction_hash_param: transaction_hash_string} = params) do
+    with {:ok, _transaction, transaction_hash} <- validate_transaction(transaction_hash_string, params) do
+      # Fetch pre-parsed FHE operations from database
+      operations = FheOperation.by_transaction_hash(transaction_hash)
+      metrics = FheOperation.transaction_metrics(transaction_hash)
+
+      conn
+      |> put_status(200)
+      |> render(:fhe_operations,
+        operations: operations,
+        total_hcu: metrics.total_hcu,
+        max_depth_hcu: metrics.max_depth_hcu,
+        operation_count: metrics.operation_count
+      )
+    end
+  end
+
   @doc """
     Function to handle GET requests to `/api/v2/transactions/:transaction_hash_param/state-changes` endpoint.
   """
   @spec state_changes(Plug.Conn.t(), map()) :: Plug.Conn.t() | {atom(), any()}
   def state_changes(conn, %{transaction_hash_param: transaction_hash_string} = params) do
     with {:ok, transaction, _transaction_hash} <- validate_transaction(transaction_hash_string, params) do
+      paging_opts = paging_options(params)
+
       state_changes_plus_next_page =
         transaction
         |> TransactionStateHelper.state_changes(
-          params
-          |> paging_options()
+          paging_opts
           |> Keyword.merge(@api_true)
           |> Keyword.put(:ip, AccessHelper.conn_to_ip_string(conn))
         )
 
-      {state_changes, next_page} = split_list_by_page(state_changes_plus_next_page)
-
-      next_page_params =
-        next_page
-        |> next_page_params(state_changes, params, true)
+      {state_changes, next_page_params} =
+        next_page_params_for_state_changes(state_changes_plus_next_page, params, paging_opts[:paging_options])
 
       conn
       |> put_status(200)
@@ -875,16 +953,15 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   operation :watchlist_transactions,
     summary: "List transactions in a user's watchlist",
     description: "Retrieves transactions in the authenticated user's watchlist.",
-    parameters: base_params() ++ define_paging_params(["block_number", "index", "items_count"]),
+    parameters: base_params() ++ define_paging_params(["block_number", "index"]),
     responses: [
       ok:
         {"Watchlist transactions.", "application/json",
          paginated_response(
-           items: Schemas.Transaction.Response,
+           items: Schemas.Transaction,
            next_page_params_example: %{
              "block_number" => 23_617_990,
-             "index" => 128,
-             "items_count" => 50
+             "index" => 128
            }
          )},
       forbidden: ForbiddenResponse.response(),
@@ -904,16 +981,15 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
         |> Keyword.merge(paging_options(params, [:validated]))
         |> Keyword.merge(@api_true)
 
-      {watchlist_names, transactions_plus_one} = Chain.fetch_watchlist_transactions(watchlist_id, full_options)
+      {watchlist_names, transactions_plus_one} =
+        WatchlistAddress.fetch_watchlist_transactions(watchlist_id, full_options)
 
-      {transactions, next_page} = split_list_by_page(transactions_plus_one)
-
-      next_page_params = next_page |> next_page_params(transactions, params)
+      {transactions, next_page_params} = paginate_list(transactions_plus_one, params, full_options[:paging_options])
 
       conn
       |> put_status(200)
       |> render(:transactions_watchlist, %{
-        transactions: transactions |> maybe_preload_ens() |> maybe_preload_metadata(),
+        transactions: transactions |> preload_transaction_list_participants(),
         next_page_params: next_page_params,
         watchlist_names: watchlist_names
       })
@@ -959,8 +1035,15 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
     with {:transaction_interpreter_enabled, true} <-
            {:transaction_interpreter_enabled, TransactionInterpretationService.enabled?()},
          {:ok, transaction, _transaction_hash} <- validate_transaction(transaction_hash_string, params, options) do
-      conn
-      |> json(TransactionInterpretationService.get_request_body(transaction))
+      case TransactionInterpretationService.get_request_body(transaction) do
+        {:ok, body} ->
+          json(conn, body)
+
+        {:error, :lock_timeout} ->
+          conn
+          |> put_status(503)
+          |> json(%{error: "Transaction data is temporarily unavailable"})
+      end
     end
   end
 
@@ -980,7 +1063,7 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
       {response, code} =
         case TransactionInterpretationService.interpret(transaction) do
           {:ok, response} -> {response, 200}
-          {:error, %Jason.DecodeError{}} -> {%{error: "Error while transaction interpreter response decoding"}, 500}
+          {:error, _decode_error} -> {%{error: "Error while transaction interpreter response decoding"}, 500}
           {{:error, error}, code} -> {%{error: error}, code}
         end
 
@@ -988,6 +1071,72 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
       |> put_status(code)
       |> json(response)
     end
+  end
+
+  @preview_necessity_by_association %{
+    :block => :optional,
+    [from_address: [:names, :smart_contract]] => :optional,
+    [to_address: [:names, :smart_contract]] => :optional
+  }
+
+  operation :preview,
+    summary: "Get lightweight transaction preview for social media embeds",
+    description: "Returns minimal transaction data (status, timestamp, method, from/to) for rendering OG previews.",
+    parameters:
+      [transaction_hash_param() | base_params()] ++
+        [
+          %OpenApiSpex.Parameter{
+            name: :preload_ens,
+            in: :query,
+            schema: %Schema{type: :boolean},
+            required: false,
+            description: "Preload ENS domain names for addresses (default: false)"
+          },
+          %OpenApiSpex.Parameter{
+            name: :preload_metadata,
+            in: :query,
+            schema: %Schema{type: :boolean},
+            required: false,
+            description: "Preload address metadata/name tags (default: false)"
+          },
+          %OpenApiSpex.Parameter{
+            name: :decode_input,
+            in: :query,
+            schema: %Schema{type: :boolean},
+            required: false,
+            description: "Decode transaction input to resolve method name (default: false)"
+          }
+        ],
+    responses: [
+      ok: {"Lightweight transaction preview.", "application/json", Schemas.Transaction.Preview},
+      not_found: NotFoundResponse.response(),
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
+  @doc """
+    Function to handle GET requests to `/api/v2/transactions/:transaction_hash_param/preview` endpoint.
+  """
+  @spec preview(Plug.Conn.t(), map()) :: Plug.Conn.t() | {atom(), any()}
+  def preview(conn, %{transaction_hash_param: transaction_hash_string} = params) do
+    options =
+      [necessity_by_association: @preview_necessity_by_association]
+      |> Keyword.merge(@api_true)
+
+    with {:ok, transaction, _transaction_hash} <- validate_transaction(transaction_hash_string, params, options) do
+      preloaded = maybe_preload_selected_meta(transaction, requested_preview_meta_fields(params))
+
+      conn
+      |> put_status(200)
+      |> render(:preview, %{transaction: preloaded, decode_input: params[:decode_input] == true})
+    end
+  end
+
+  # Both preloads are opt-in per request, so only what the caller asked for is
+  # fetched. When both are requested they are fetched concurrently.
+  defp requested_preview_meta_fields(params) do
+    for {param, field} <- [preload_ens: :ens_domain_name, preload_metadata: :metadata],
+        params[param] == true,
+        do: field
   end
 
   operation :blobs,
@@ -1077,15 +1226,14 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
   operation :beacon_deposits,
     summary: "List beacon deposits in a transaction",
     description: "Retrieves beacon deposits included in a specific transaction with pagination support.",
-    parameters: [transaction_hash_param() | base_params()] ++ define_paging_params(["index", "items_count"]),
+    parameters: [transaction_hash_param() | base_params()] ++ define_paging_params(["index"]),
     responses: [
       ok:
         {"Beacon deposits for transaction.", "application/json",
          paginated_response(
            items: Schemas.Beacon.Deposit.Response,
            next_page_params_example: %{
-             "index" => 2_287_943,
-             "items_count" => 50
+             "index" => 2_287_943
            }
          )},
       not_found: NotFoundResponse.response(),
@@ -1134,22 +1282,17 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
         |> Keyword.merge(DepositController.paging_options(params))
 
       deposit_plus_one = BeaconDeposit.from_transaction_hash(transaction_hash, full_options)
-      {deposits, next_page} = split_list_by_page(deposit_plus_one)
 
-      next_page_params =
-        next_page
-        |> next_page_params(
-          deposits,
-          params,
-          false,
-          DepositController.paging_function()
+      {deposits, next_page_params} =
+        paginate_list(deposit_plus_one, params, full_options[:paging_options],
+          paging_function: DepositController.paging_function()
         )
 
       conn
       |> put_status(200)
       |> put_view(DepositView)
       |> render(:deposits, %{
-        deposits: deposits |> maybe_preload_ens() |> maybe_preload_metadata(),
+        deposits: deposits |> maybe_preload_ens_and_metadata(),
         next_page_params: next_page_params
       })
     end

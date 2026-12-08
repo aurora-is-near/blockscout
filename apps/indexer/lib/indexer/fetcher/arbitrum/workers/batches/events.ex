@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.Workers.Batches.Events do
   @moduledoc """
   Provides functionality for retrieving Arbitrum `SequencerBatchDelivered` event logs.
@@ -7,8 +8,6 @@ defmodule Indexer.Fetcher.Arbitrum.Workers.Batches.Events do
 
   alias EthereumJSONRPC.Arbitrum.Constants.Events, as: ArbitrumEvents
   alias Indexer.Helper, as: IndexerHelper
-
-  require Logger
 
   @doc """
     Fetches `SequencerBatchDelivered` event logs from the `SequencerInbox` contract within a block range.

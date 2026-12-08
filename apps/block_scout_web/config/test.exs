@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 import Config
 
 config :block_scout_web, :sql_sandbox, true
@@ -21,6 +22,8 @@ config :wallaby, screenshot_on_failure: true, driver: Wallaby.Chrome, js_errors:
 config :block_scout_web, BlockScoutWeb.Counters.BlocksIndexedCounter, enabled: false
 
 config :block_scout_web, BlockScoutWeb.Counters.InternalTransactionsIndexedCounter, enabled: false
+
+config :oauth2, adapter: Explorer.Mock.TeslaAdapter
 
 config :tesla, adapter: Explorer.Mock.TeslaAdapter
 

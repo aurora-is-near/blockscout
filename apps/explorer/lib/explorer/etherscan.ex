@@ -1,15 +1,16 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Etherscan do
   @moduledoc """
   The etherscan context.
   """
 
+  use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
+
   import Ecto.Query
 
-  import Explorer.Chain.SmartContract, only: [burn_address_hash_string: 0]
-
   alias Explorer.{Chain, Repo}
-  alias Explorer.Chain.{Address, Block, DenormalizationHelper, Hash, InternalTransaction, TokenTransfer, Transaction}
   alias Explorer.Chain.Address.{CurrentTokenBalance, TokenBalance}
+  alias Explorer.Chain.{Block, DenormalizationHelper, Hash, InternalTransaction, TokenTransfer, Transaction}
   alias Explorer.Chain.Transaction.History.TransactionStats
   alias Explorer.Etherscan.Logs
 
@@ -23,6 +24,8 @@ defmodule Explorer.Etherscan do
     start_timestamp: nil,
     end_timestamp: nil
   }
+
+  @api_true [api?: true]
 
   @doc """
   Returns the maximum allowed page size number.
@@ -80,21 +83,46 @@ defmodule Explorer.Etherscan do
     list_pending_transactions_query(address_hash, merged_options)
   end
 
+  # Rollup L1 data fee columns of `transactions`, exposed by the Etherscan-compatible API as
+  # `L1FeesPaid` (and, on OP-stack chains, `L1GasUsed`, `L1GasPrice`, `L1FeeScalar`). The list is
+  # resolved at compile time because `map/2` and `struct/2` selects validate field names against the
+  # schema, which only has these fields on the corresponding chain types.
+  @l1_fee_transaction_fields (case @chain_type do
+                                :optimism -> ~w(l1_fee l1_gas_used l1_gas_price l1_fee_scalar)a
+                                :scroll -> ~w(l1_fee)a
+                                _ -> []
+                              end)
+
+  @doc """
+  Returns the list of transaction fields holding the rollup L1 data fee data for the current
+  chain type. Empty on chain types without an L1 fee.
+  """
+  @spec l1_fee_transaction_fields() :: [atom()]
+  def l1_fee_transaction_fields, do: @l1_fee_transaction_fields
+
+  # Adds the parent transaction's L1 fee columns to an internal transactions query whose transaction
+  # is the first join (see `InternalTransaction.join_transaction_query/1`). No-op on chain types
+  # without an L1 fee.
+  if @l1_fee_transaction_fields == [] do
+    defp select_merge_l1_fee_fields(query), do: query
+  else
+    defp select_merge_l1_fee_fields(query) do
+      select_merge(query, [_internal_transaction, transaction], map(transaction, ^@l1_fee_transaction_fields))
+    end
+  end
+
   @internal_transaction_fields ~w(
     block_number
-    from_address_hash
-    to_address_hash
-    transaction_hash
     transaction_index
     index
     value
-    created_contract_address_hash
     input
     type
     call_type
+    call_type_enum
     gas
     gas_used
-    error
+    error_id
   )a
 
   @doc """
@@ -127,36 +155,60 @@ defmodule Explorer.Etherscan do
 
     query =
       if DenormalizationHelper.transactions_denormalization_finished?() do
-        from(
-          it in InternalTransaction,
-          inner_join: transaction in assoc(it, :transaction),
-          where: not is_nil(transaction.block_hash),
-          where: it.transaction_hash == ^transaction_hash,
-          limit: 10_000,
-          select:
-            merge(map(it, ^@internal_transaction_fields), %{
-              block_timestamp: transaction.block_timestamp
-            })
+        InternalTransaction
+        |> InternalTransaction.join_transaction_query()
+        |> InternalTransaction.join_address_mapping_query(:from_address)
+        |> InternalTransaction.join_address_mapping_query(:to_address)
+        |> InternalTransaction.join_address_mapping_query(:created_contract_address)
+        |> where(not is_nil(as(:transaction).block_hash))
+        |> where(as(:transaction).hash == ^transaction_hash)
+        |> limit(10_000)
+        |> select(
+          [it],
+          merge(map(it, ^@internal_transaction_fields), %{
+            block_timestamp: as(:transaction).block_timestamp,
+            transaction_hash: as(:transaction).hash,
+            from_address_hash: as(:from_address_mapping).address_hash,
+            to_address_hash: as(:to_address_mapping).address_hash,
+            created_contract_address_hash: as(:created_contract_address_mapping).address_hash
+          })
         )
       else
-        from(
-          it in InternalTransaction,
-          inner_join: t in assoc(it, :transaction),
-          inner_join: b in assoc(t, :block),
-          where: it.transaction_hash == ^transaction_hash,
-          limit: 10_000,
-          select:
-            merge(map(it, ^@internal_transaction_fields), %{
-              block_timestamp: b.timestamp
-            })
+        InternalTransaction
+        |> InternalTransaction.join_transaction_query()
+        |> InternalTransaction.join_address_mapping_query(:from_address)
+        |> InternalTransaction.join_address_mapping_query(:to_address)
+        |> InternalTransaction.join_address_mapping_query(:created_contract_address)
+        |> join(:inner, [it, t], b in assoc(t, :block), as: :block)
+        |> where(as(:transaction).hash == ^transaction_hash)
+        |> limit(10_000)
+        |> select(
+          [it],
+          merge(map(it, ^@internal_transaction_fields), %{
+            block_timestamp: as(:block).timestamp,
+            transaction_hash: as(:transaction).hash,
+            from_address_hash: as(:from_address_mapping).address_hash,
+            to_address_hash: as(:to_address_mapping).address_hash,
+            created_contract_address_hash: as(:created_contract_address_mapping).address_hash
+          })
         )
       end
 
     query
+    |> select_merge_l1_fee_fields()
     |> InternalTransaction.where_is_different_from_parent_transaction()
-    |> InternalTransaction.where_nonpending_block()
+    |> InternalTransaction.where_nonpending_operation()
     |> InternalTransaction.include_zero_value(options.include_zero_value)
+    |> order_by(
+      [q],
+      [
+        {^options.order_by_direction, q.block_number},
+        {^options.order_by_direction, q.transaction_index},
+        {^options.order_by_direction, q.index}
+      ]
+    )
     |> Repo.replica().all()
+    |> InternalTransaction.preload_error()
   end
 
   def list_internal_transactions(
@@ -167,15 +219,25 @@ defmodule Explorer.Etherscan do
 
     options
     |> options_to_directions()
+    |> then(fn directions ->
+      if Enum.member?(directions, :to_address_hash) do
+        directions
+        |> Kernel.--([:created_contract_address_hash, :to_address_hash])
+        |> Enum.concat([:to])
+      else
+        directions
+      end
+    end)
     |> Enum.map(fn direction ->
       options
       |> consensus_internal_transactions_with_transactions_and_blocks_query()
-      |> InternalTransaction.where_address_fields_match(address_hash, direction)
+      |> select_merge_l1_fee_fields()
+      |> InternalTransaction.where_address_fields_match(address_hash, direction, @api_true)
       |> InternalTransaction.where_is_different_from_parent_transaction()
       |> InternalTransaction.include_zero_value(options.include_zero_value)
       |> where_start_block_match_internal_transaction(options)
       |> where_end_block_match_internal_transaction(options)
-      |> InternalTransaction.where_nonpending_block()
+      |> InternalTransaction.where_nonpending_operation()
       |> Chain.wrapped_union_subquery()
     end)
     |> Enum.reduce(fn query, acc ->
@@ -193,6 +255,8 @@ defmodule Explorer.Etherscan do
     |> offset(^options_to_offset(options))
     |> limit(^options.page_size)
     |> Repo.replica().all()
+    |> InternalTransaction.preload_error()
+    |> InternalTransaction.preload_transaction()
   end
 
   def list_internal_transactions(
@@ -205,70 +269,103 @@ defmodule Explorer.Etherscan do
 
     options
     |> internal_transactions_query(consensus_blocks)
+    |> select_merge_l1_fee_fields()
     |> InternalTransaction.where_is_different_from_parent_transaction()
     |> InternalTransaction.include_zero_value(options.include_zero_value)
     |> where_start_block_match_internal_transaction(options)
     |> where_end_block_match_internal_transaction(options)
     |> Repo.replica().all()
+    |> InternalTransaction.preload_error()
+    |> InternalTransaction.preload_transaction()
   end
 
   defp consensus_internal_transactions_with_transactions_and_blocks_query(options) do
     if DenormalizationHelper.transactions_denormalization_finished?() do
-      from(
-        it in InternalTransaction,
-        as: :internal_transaction,
-        inner_join: transaction in assoc(it, :transaction),
-        where: not is_nil(transaction.block_hash),
-        where: transaction.block_consensus == true,
-        order_by: [
+      InternalTransaction
+      |> from(as: :internal_transaction)
+      |> InternalTransaction.join_transaction_query()
+      |> InternalTransaction.join_address_mapping_query(:from_address)
+      |> InternalTransaction.join_address_mapping_query(:to_address)
+      |> InternalTransaction.join_address_mapping_query(:created_contract_address)
+      |> where(not is_nil(as(:transaction).block_hash))
+      |> where(as(:transaction).block_consensus == true)
+      |> order_by(
+        [it],
+        [
           {^options.order_by_direction, it.block_number},
           {^options.order_by_direction, it.transaction_index},
           {^options.order_by_direction, it.index}
-        ],
-        limit: ^options_to_limit_for_inner_query(options),
-        select:
-          merge(map(it, ^@internal_transaction_fields), %{
-            block_timestamp: transaction.block_timestamp
-          })
+        ]
+      )
+      |> limit(^options_to_limit_for_inner_query(options))
+      |> select(
+        [it, transaction],
+        merge(map(it, ^@internal_transaction_fields), %{
+          block_timestamp: transaction.block_timestamp,
+          transaction_hash: transaction.hash,
+          from_address_hash: as(:from_address_mapping).address_hash,
+          to_address_hash: as(:to_address_mapping).address_hash,
+          created_contract_address_hash: as(:created_contract_address_mapping).address_hash
+        })
       )
     else
-      from(
-        it in InternalTransaction,
-        as: :internal_transaction,
-        inner_join: t in assoc(it, :transaction),
-        inner_join: b in assoc(t, :block),
-        where: b.consensus == true,
-        order_by: [
+      InternalTransaction
+      |> from(as: :internal_transaction)
+      |> InternalTransaction.join_transaction_query()
+      |> InternalTransaction.join_address_mapping_query(:from_address)
+      |> InternalTransaction.join_address_mapping_query(:to_address)
+      |> InternalTransaction.join_address_mapping_query(:created_contract_address)
+      |> join(:inner, [_it, t], b in assoc(t, :block), as: :block)
+      |> where(as(:block).consensus == true)
+      |> order_by(
+        [it],
+        [
           {^options.order_by_direction, it.block_number},
           {^options.order_by_direction, it.transaction_index},
           {^options.order_by_direction, it.index}
-        ],
-        limit: ^options_to_limit_for_inner_query(options),
-        select:
-          merge(map(it, ^@internal_transaction_fields), %{
-            block_timestamp: b.timestamp
-          })
+        ]
+      )
+      |> limit(^options_to_limit_for_inner_query(options))
+      |> select(
+        [it],
+        merge(map(it, ^@internal_transaction_fields), %{
+          block_timestamp: as(:block).timestamp,
+          transaction_hash: as(:transaction).hash,
+          from_address_hash: as(:from_address_mapping).address_hash,
+          to_address_hash: as(:to_address_mapping).address_hash,
+          created_contract_address_hash: as(:created_contract_address_mapping).address_hash
+        })
       )
     end
   end
 
   defp internal_transactions_query(options, consensus_blocks) do
-    from(
-      it in InternalTransaction,
-      as: :internal_transaction,
-      inner_join: block in subquery(consensus_blocks),
-      on: it.block_number == block.number,
-      order_by: [
+    InternalTransaction
+    |> from(as: :internal_transaction)
+    |> InternalTransaction.join_transaction_query()
+    |> InternalTransaction.join_address_mapping_query(:from_address)
+    |> InternalTransaction.join_address_mapping_query(:to_address)
+    |> InternalTransaction.join_address_mapping_query(:created_contract_address)
+    |> join(:inner, [it], block in subquery(consensus_blocks), on: it.block_number == block.number, as: :block)
+    |> order_by(
+      [it],
+      [
         {^options.order_by_direction, it.block_number},
         {^options.order_by_direction, it.transaction_index},
         {^options.order_by_direction, it.index}
-      ],
-      limit: ^options.page_size,
-      offset: ^options_to_offset(options),
-      select:
-        merge(map(it, ^@internal_transaction_fields), %{
-          block_timestamp: block.timestamp
-        })
+      ]
+    )
+    |> limit(^options.page_size)
+    |> offset(^options_to_offset(options))
+    |> select(
+      [it],
+      merge(map(it, ^@internal_transaction_fields), %{
+        block_timestamp: as(:block).timestamp,
+        transaction_hash: as(:transaction).hash,
+        from_address_hash: as(:from_address_mapping).address_hash,
+        to_address_hash: as(:to_address_mapping).address_hash,
+        created_contract_address_hash: as(:created_contract_address_mapping).address_hash
+      })
     )
   end
 
@@ -325,6 +422,9 @@ defmodule Explorer.Etherscan do
 
       :zrc2 ->
         list_zrc2_token_transfers(address_hash, contract_address_hash, options)
+
+      :erc7984 ->
+        list_erc7984_token_transfers(address_hash, contract_address_hash, options)
     end
   end
 
@@ -430,7 +530,7 @@ defmodule Explorer.Etherscan do
     to_address_hash
     value
     revert_reason
-  )a
+  )a ++ @l1_fee_transaction_fields
 
   @pending_transaction_fields ~w(
     created_contract_address_hash
@@ -461,7 +561,7 @@ defmodule Explorer.Etherscan do
     |> Enum.map(fn direction ->
       query
       |> where_address_match(address_hash, direction)
-      |> Chain.pending_transactions_query()
+      |> Transaction.pending_transactions_query()
       |> order_by([transaction], desc: transaction.inserted_at, desc: transaction.hash)
       |> Chain.wrapped_union_subquery()
     end)
@@ -548,7 +648,9 @@ defmodule Explorer.Etherscan do
   end
 
   defp list_erc20_token_transfers(address_hash, contract_address_hash, options) do
-    "ERC-20" |> base_token_transfers_query(address_hash, contract_address_hash, options) |> Repo.replica().all()
+    ["ERC-20", "ERC-8056"]
+    |> base_token_transfers_query(address_hash, contract_address_hash, options)
+    |> Repo.replica().all()
   end
 
   # Retrieves token transfers filtered by ZRC-2 type with optional address and contract filtering.
@@ -577,17 +679,19 @@ defmodule Explorer.Etherscan do
   end
 
   defp list_erc1155_token_transfers(address_hash, contract_address_hash, options) do
-    "ERC-1155"
-    |> base_token_transfers_query(address_hash, contract_address_hash, options)
+    base_query = build_erc1155_base_query(address_hash, contract_address_hash, options)
+
+    from(tt in {"base", TokenTransfer})
+    |> with_cte("base", as: ^base_query, materialized: true)
     |> join(
       :inner,
-      [token_transfer],
+      [tt],
       unnest in fragment(
-        "LATERAL (SELECT unnest(?) AS token_id, unnest(COALESCE(?, ARRAY[?])) AS amount, GENERATE_SERIES(0, COALESCE(ARRAY_LENGTH(?, 1), 0) - 1) as index_in_batch)",
-        token_transfer.token_ids,
-        token_transfer.amounts,
-        token_transfer.amount,
-        token_transfer.amounts
+        "LATERAL (SELECT unnest(?) AS token_id, unnest(COALESCE(?, ARRAY[?])) AS amount, GENERATE_SERIES(0, COALESCE(ARRAY_LENGTH(?, 1), 0) - 1) AS index_in_batch)",
+        tt.token_ids,
+        tt.amounts,
+        tt.amount,
+        tt.amounts
       ),
       as: :unnest,
       on: true
@@ -597,11 +701,51 @@ defmodule Explorer.Etherscan do
       amount: fragment("?::numeric", unnest.amount),
       index_in_batch: fragment("?::integer", unnest.index_in_batch)
     })
-    |> order_by(
-      [unnest: unnest],
+    |> order_by([tt, unnest: unnest], [
+      {^options.order_by_direction, tt.block_number},
+      {^options.order_by_direction, tt.log_index},
       {^options.order_by_direction, unnest.index_in_batch}
-    )
+    ])
+    |> limit(^options.page_size)
+    |> offset(^options_to_offset(options))
+    |> maybe_preload_entities()
     |> Repo.replica().all()
+  end
+
+  defp build_erc1155_base_query(nil, contract_address_hash, options) do
+    TokenTransfer.only_consensus_transfers_query()
+    |> TokenTransfer.maybe_filter_by_token_type("ERC-1155")
+    |> where_contract_address_match(contract_address_hash)
+    |> where_start_block_match_tt(options)
+    |> where_end_block_match_tt(options)
+    |> order_by([tt], [
+      {^options.order_by_direction, tt.block_number},
+      {^options.order_by_direction, tt.log_index}
+    ])
+  end
+
+  defp build_erc1155_base_query(address_hash, contract_address_hash, options) do
+    inner =
+      TokenTransfer.only_consensus_transfers_query()
+      |> TokenTransfer.maybe_filter_by_token_type("ERC-1155")
+      |> where_contract_address_match(contract_address_hash)
+      |> where_start_block_match_tt(options)
+      |> where_end_block_match_tt(options)
+      |> order_by([tt], [
+        {^options.order_by_direction, tt.block_number},
+        {^options.order_by_direction, tt.log_index}
+      ])
+      |> limit(^options_to_limit_for_inner_query(options))
+
+    from_query = inner |> where([tt], tt.from_address_hash == ^address_hash) |> Chain.wrapped_union_subquery()
+    to_query = inner |> where([tt], tt.to_address_hash == ^address_hash) |> Chain.wrapped_union_subquery()
+
+    union(from_query, ^to_query)
+    |> Chain.wrapped_union_subquery()
+    |> order_by([q], [
+      {^options.order_by_direction, q.block_number},
+      {^options.order_by_direction, q.log_index}
+    ])
   end
 
   defp list_erc404_token_transfers(address_hash, contract_address_hash, options) do
@@ -610,39 +754,89 @@ defmodule Explorer.Etherscan do
     |> Repo.replica().all()
   end
 
-  defp base_token_transfers_query(transfers_type, address_hash, contract_address_hash, options) do
+  defp list_erc7984_token_transfers(address_hash, contract_address_hash, options) do
+    "ERC-7984"
+    |> base_token_transfers_query(address_hash, contract_address_hash, options)
+    |> Repo.replica().all()
+  end
+
+  defp base_token_transfers_query(transfers_type, nil, contract_address_hash, options) do
     TokenTransfer.only_consensus_transfers_query()
     |> TokenTransfer.maybe_filter_by_token_type(transfers_type)
     |> where_contract_address_match(contract_address_hash)
-    |> where_address_match_token_transfer(address_hash)
+    |> where_start_block_match_tt(options)
+    |> where_end_block_match_tt(options)
     |> order_by([tt], [
       {^options.order_by_direction, tt.block_number},
       {^options.order_by_direction, tt.log_index}
     ])
-    |> where_start_block_match_tt(options)
-    |> where_end_block_match_tt(options)
     |> limit(^options.page_size)
     |> offset(^options_to_offset(options))
     |> maybe_preload_entities()
   end
 
-  defp maybe_preload_entities(query) do
-    if DenormalizationHelper.tt_denormalization_finished?() do
-      query
-      |> preload([:transaction, :token])
-    else
-      query
-      |> preload([:block, :token, :transaction])
-    end
+  defp base_token_transfers_query(transfers_type, address_hash, contract_address_hash, options) do
+    inner_query =
+      TokenTransfer.only_consensus_transfers_query()
+      |> TokenTransfer.maybe_filter_by_token_type(transfers_type)
+      |> where_contract_address_match(contract_address_hash)
+      |> where_start_block_match_tt(options)
+      |> where_end_block_match_tt(options)
+      |> order_by([tt], [
+        {^options.order_by_direction, tt.block_number},
+        {^options.order_by_direction, tt.log_index}
+      ])
+      |> limit(^options_to_limit_for_inner_query(options))
+
+    from_query = inner_query |> where([tt], tt.from_address_hash == ^address_hash) |> Chain.wrapped_union_subquery()
+    to_query = inner_query |> where([tt], tt.to_address_hash == ^address_hash) |> Chain.wrapped_union_subquery()
+
+    union(from_query, ^to_query)
+    |> Chain.wrapped_union_subquery()
+    |> order_by([q], [
+      {^options.order_by_direction, q.block_number},
+      {^options.order_by_direction, q.log_index}
+    ])
+    |> limit(^options.page_size)
+    |> offset(^options_to_offset(options))
+    |> maybe_preload_entities()
   end
 
-  defp where_start_block_match(query, %{startblock: nil}), do: query
+  # Transaction fields needed to render the `tokentx`-family RPC responses (see
+  # `BlockScoutWeb.API.RPC.AddressView.prepare_common_token_transfer/3`) and to decode the method call.
+  # Token transfers are fetched in pages of up to `@default_options.page_size` items, so preloading full
+  # transaction rows for each of them was one of the top consumers of DB time on the API read replica.
+  # `hash` must stay in the list: Ecto uses it to match preloaded transactions to token transfers.
+  @token_transfer_transaction_fields [
+    :hash,
+    :block_timestamp,
+    :nonce,
+    :index,
+    :gas,
+    :gas_price,
+    :gas_used,
+    :cumulative_gas_used,
+    :input,
+    :to_address_hash,
+    :created_contract_address_hash
+  ]
+
+  @token_transfer_transaction_fields @token_transfer_transaction_fields ++ @l1_fee_transaction_fields
+
+  defp maybe_preload_entities(query) do
+    transaction_query =
+      from(transaction in Transaction, select: struct(transaction, ^@token_transfer_transaction_fields))
+
+    if DenormalizationHelper.tt_denormalization_finished?() do
+      preload(query, [:token, transaction: ^transaction_query])
+    else
+      preload(query, [:block, :token, transaction: ^transaction_query])
+    end
+  end
 
   defp where_start_block_match(query, %{startblock: start_block}) do
     where(query, [..., block], block.number >= ^start_block)
   end
-
-  defp where_end_block_match(query, %{endblock: nil}), do: query
 
   defp where_end_block_match(query, %{endblock: end_block}) do
     where(query, [..., block], block.number <= ^end_block)
@@ -718,12 +912,6 @@ defmodule Explorer.Etherscan do
     where(query, [tt], tt.token_contract_address_hash == ^contract_address_hash)
   end
 
-  defp where_address_match_token_transfer(query, nil), do: query
-
-  defp where_address_match_token_transfer(query, address_hash) do
-    where(query, [tt], tt.from_address_hash == ^address_hash or tt.to_address_hash == ^address_hash)
-  end
-
   defp options_to_offset(options), do: (options.page_number - 1) * options.page_size
 
   defp options_to_limit_for_inner_query(options), do: options.page_number * options.page_size
@@ -767,33 +955,6 @@ defmodule Explorer.Etherscan do
   """
   @spec list_logs(map()) :: [map()]
   def list_logs(filter), do: Logs.list_logs(filter)
-
-  @spec fetch_sum_coin_total_supply() :: non_neg_integer
-  def fetch_sum_coin_total_supply do
-    query =
-      from(
-        a0 in Address,
-        select: fragment("SUM(a0.fetched_coin_balance)"),
-        where: a0.fetched_coin_balance > ^0
-      )
-
-    Repo.replica().one!(query, timeout: :infinity) || 0
-  end
-
-  @spec fetch_sum_coin_total_supply_minus_burnt() :: non_neg_integer
-  def fetch_sum_coin_total_supply_minus_burnt do
-    {:ok, burn_address_hash} = Chain.string_to_address_hash(burn_address_hash_string())
-
-    query =
-      from(
-        a0 in Address,
-        select: fragment("SUM(a0.fetched_coin_balance)"),
-        where: a0.hash != ^burn_address_hash,
-        where: a0.fetched_coin_balance > ^0
-      )
-
-    Repo.replica().one!(query, timeout: :infinity) || 0
-  end
 
   @doc """
   It is used by `totalfees` API endpoint of `stats` module for retrieving of total fee per day

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.ZkSync.TransactionBatch do
   @moduledoc """
     Discovers new batches and populates the `zksync_transaction_batches` table.
@@ -13,8 +14,6 @@ defmodule Indexer.Fetcher.ZkSync.TransactionBatch do
 
   use GenServer
   use Indexer.Fetcher
-
-  require Logger
 
   alias Explorer.Chain.ZkSync.Reader
   alias Indexer.Fetcher.ZkSync.Discovery.Workers

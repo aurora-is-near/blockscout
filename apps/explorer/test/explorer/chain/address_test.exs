@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.AddressTest do
   use Explorer.DataCase
 
   import Mox
 
   alias Explorer.Chain.Address
-  alias Explorer.Repo
+  alias Explorer.{Factory, Repo}
 
   setup :verify_on_exit!
 
@@ -78,6 +79,46 @@ defmodule Explorer.Chain.AddressTest do
                |> Enum.map(& &1.hash)
     end
 
+    test "leaves out the addresses configured in TOP_ADDRESSES_EXCLUDED_ADDRESSES" do
+      excluded = insert(:address, fetched_coin_balance: 10, transactions_count: 10)
+
+      kept_hashes =
+        2..1//-1
+        |> Enum.map(&insert(:address, fetched_coin_balance: &1, transactions_count: &1))
+        |> Enum.map(& &1.hash)
+
+      with_excluded_top_addresses([excluded.hash], fn ->
+        # first page, served through the cache refill
+        assert kept_hashes == Address.list_top_addresses() |> Enum.map(& &1.hash)
+
+        # sorted request, served straight from the database
+        assert kept_hashes ==
+                 [sorting: [desc: :transactions_count]]
+                 |> Address.list_top_addresses()
+                 |> Enum.map(& &1.hash)
+      end)
+
+      assert [excluded.hash | kept_hashes] == Address.list_top_addresses() |> Enum.map(& &1.hash)
+    end
+
+    defp with_excluded_top_addresses(hashes, fun) do
+      initial = Application.get_env(:explorer, Address)
+
+      Application.put_env(
+        :explorer,
+        Address,
+        Keyword.merge(initial || [], excluded_top_addresses: Enum.map(hashes, &to_string/1))
+      )
+
+      try do
+        fun.()
+      after
+        if initial,
+          do: Application.put_env(:explorer, Address, initial),
+          else: Application.delete_env(:explorer, Address)
+      end
+    end
+
     # flaky test
     # test "with top addresses in order with matching value" do
     #   test_hashes =
@@ -128,5 +169,48 @@ defmodule Explorer.Chain.AddressTest do
 
     #   assert tail_result == expected_tail
     # end
+  end
+
+  describe "find_contract_address/1" do
+    test "doesn't find an address that doesn't have a code" do
+      address = insert(:address, contract_code: nil)
+
+      response = Address.find_contract_address(address.hash)
+
+      assert {:error, :not_found} == response
+    end
+
+    test "doesn't find a nonexistent address" do
+      nonexistent_address_hash = Factory.address_hash()
+
+      response = Address.find_contract_address(nonexistent_address_hash)
+
+      assert {:error, :not_found} == response
+    end
+
+    test "finds a contract address" do
+      address =
+        insert(:address, contract_code: Factory.data("contract_code"), smart_contract: nil, names: [])
+        |> Repo.preload(
+          [
+            :token,
+            [smart_contract: :smart_contract_additional_sources],
+            Explorer.Chain.SmartContract.Proxy.Models.Implementation.proxy_implementations_association()
+          ] ++ [Address.contract_creation_transaction_association()]
+        )
+
+      options = [
+        necessity_by_association: %{
+          :names => :optional,
+          :smart_contract => :optional,
+          :token => :optional,
+          Address.contract_creation_transaction_association() => :optional
+        }
+      ]
+
+      response = Address.find_contract_address(address.hash, options)
+
+      assert response == {:ok, address}
+    end
   end
 end

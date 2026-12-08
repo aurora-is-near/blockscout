@@ -1,10 +1,10 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule ConfigHelper do
   require Logger
 
   import Bitwise
   alias Explorer.Market.Source
   alias Indexer.Transform.Blocks
-  alias Utils.ConfigHelper
 
   def repos do
     base_repos = [Explorer.Repo, Explorer.Repo.Account]
@@ -13,10 +13,10 @@ defmodule ConfigHelper do
       %{
         {:arbitrum, nil} => [Explorer.Repo.Arbitrum],
         {:blackfort, nil} => [Explorer.Repo.Blackfort],
+        {:eden, nil} => [Explorer.Repo.Eden],
         {:ethereum, nil} => [Explorer.Repo.Beacon],
         {:filecoin, nil} => [Explorer.Repo.Filecoin],
         {:optimism, nil} => [Explorer.Repo.Optimism],
-        {:polygon_zkevm, nil} => [Explorer.Repo.PolygonZkevm],
         {:rsk, nil} => [Explorer.Repo.RSK],
         {:scroll, nil} => [Explorer.Repo.Scroll],
         {:shibarium, nil} => [Explorer.Repo.Shibarium],
@@ -35,7 +35,6 @@ defmodule ConfigHelper do
     ext_repos =
       [
         {parse_bool_env_var("BRIDGED_TOKENS_ENABLED"), Explorer.Repo.BridgedTokens},
-        {parse_bool_env_var("MUD_INDEXER_ENABLED"), Explorer.Repo.Mud},
         {parse_bool_env_var("SHRINK_INTERNAL_TRANSACTIONS_ENABLED"), Explorer.Repo.ShrunkInternalTransactions},
         {mode() in [:indexer, :api], Explorer.Repo.EventNotifications}
       ]
@@ -125,14 +124,25 @@ defmodule ConfigHelper do
     |> :timer.seconds()
   end
 
-  @spec parse_integer_env_var(String.t(), integer()) :: non_neg_integer()
-  def parse_integer_env_var(env_var, default_value) do
-    env_var
-    |> safe_get_env(to_string(default_value))
-    |> Integer.parse()
-    |> case do
-      {integer, _} -> integer
-      _ -> 0
+  @spec parse_integer_env_var(String.t(), integer(), keyword()) :: integer()
+  def parse_integer_env_var(env_var, default_value, opts \\ []) do
+    raw_value = safe_get_env(env_var, to_string(default_value))
+
+    result =
+      case Integer.parse(raw_value) do
+        {integer, _} -> integer
+        _ -> raise "#{env_var} must be an integer, got: #{raw_value}"
+      end
+
+    case Keyword.get(opts, :min) do
+      nil ->
+        result
+
+      min when result < min ->
+        raise "#{env_var} must be >= #{min}, got: #{result}"
+
+      _ ->
+        result
     end
   end
 
@@ -147,39 +157,59 @@ defmodule ConfigHelper do
     end
   end
 
+  @doc """
+  Parses a non-negative integer from the env var. Returns `nil` when the env var is unset,
+  blank, negative, or not a fully-formed integer (e.g. has trailing text).
+  Surrounding whitespace is ignored.
+  """
   @spec parse_integer_or_nil_env_var(String.t()) :: non_neg_integer() | nil
   def parse_integer_or_nil_env_var(env_var) do
     env_var
     |> System.get_env("")
+    |> String.trim()
     |> Integer.parse()
     |> case do
-      {integer, _} -> integer
+      {integer, ""} when integer >= 0 -> integer
       _ -> nil
     end
   end
 
-  @spec parse_time_env_var(String.t(), String.t() | nil) :: non_neg_integer() | nil
-  def parse_time_env_var(env_var, default_value \\ nil) do
+  @doc """
+  Parses a time value (e.g. `10s`, `5m`, `1h`) from the env var into milliseconds.
+
+  Options:
+    * `:min` - the minimum allowed value in milliseconds; a smaller value (e.g. a negative duration) raises at startup.
+  """
+  @spec parse_time_env_var(String.t(), String.t() | nil, keyword()) :: integer() | nil
+  def parse_time_env_var(env_var, default_value \\ nil, opts \\ []) do
     case safe_get_env(env_var, default_value) do
       "" ->
         nil
 
       value ->
-        case ConfigHelper.parse_time_value(value) do
+        case Utils.ConfigHelper.parse_time_value(value) do
           :error ->
             raise "Invalid time format in environment variable #{env_var}: #{value}"
 
           time ->
-            time
+            validate_min(env_var, time, value, Keyword.get(opts, :min))
         end
     end
   end
+
+  defp validate_min(_env_var, time, _raw_value, nil), do: time
+
+  defp validate_min(env_var, time, raw_value, min) when time < min do
+    raise "#{env_var} must be >= #{min} ms, got: #{raw_value}"
+  end
+
+  defp validate_min(_env_var, time, _raw_value, _min), do: time
 
   @doc """
   Parses value of env var through catalogued values list. If a value is not in the list, nil is returned.
   Also, the application shutdown option is supported, if a value is wrong.
   """
-  @spec parse_catalog_value(String.t(), List.t(), bool(), String.t() | nil) :: atom() | nil
+  @spec parse_catalog_value(String.t(), List.t(), boolean(), String.t() | nil) :: atom() | nil
   def parse_catalog_value(env_var, catalog, shutdown_on_wrong_value?, default_value \\ nil) do
     value = env_var |> safe_get_env(default_value)
 
@@ -209,7 +239,7 @@ defmodule ConfigHelper do
   the map, nil is returned. Also, the application shutdown option is supported,
   if a value is wrong.
   """
-  @spec parse_catalog_map_value(String.t(), %{binary() => any()}, bool(), String.t() | nil) :: any() | nil
+  @spec parse_catalog_map_value(String.t(), %{binary() => any()}, boolean(), String.t() | nil) :: any() | nil
   def parse_catalog_map_value(env_var, catalog, shutdown_on_wrong_key?, default_key \\ nil) do
     key = env_var |> safe_get_env(default_key)
 
@@ -230,16 +260,6 @@ defmodule ConfigHelper do
     else
       nil
     end
-  end
-
-  def safe_get_env(env_var, default_value) do
-    env_var
-    |> System.get_env(default_value)
-    |> case do
-      "" -> default_value
-      value -> value
-    end
-    |> to_string()
   end
 
   @spec parse_bool_env_var(String.t(), String.t()) :: boolean()
@@ -263,9 +283,23 @@ defmodule ConfigHelper do
     if(disable_indexer?, do: :timer.seconds(1), else: false)
   end
 
-  @spec cache_global_ttl(boolean()) :: non_neg_integer()
+  @doc """
+  TTL of a cache that the indexer keeps up to date: `nil` (no expiration) while
+  the indexer runs, a fixed 5 seconds when it is disabled.
+  """
+  @spec cache_global_ttl(boolean()) :: non_neg_integer() | nil
   def cache_global_ttl(disable_indexer?) do
     if(disable_indexer?, do: :timer.seconds(5))
+  end
+
+  @doc """
+  Same as `cache_global_ttl/1`, but when the indexer is disabled the TTL is read
+  from the `env_var` environment variable (in the time format accepted by
+  `parse_time_env_var/2`), falling back to `default_value` when it is not set.
+  """
+  @spec cache_global_ttl(boolean(), String.t(), String.t()) :: non_neg_integer() | nil
+  def cache_global_ttl(disable_indexer?, env_var, default_value) do
+    if(disable_indexer?, do: parse_time_env_var(env_var, default_value))
   end
 
   @spec indexer_memory_limit() :: integer()
@@ -350,7 +384,7 @@ defmodule ConfigHelper do
   def parse_json_env_var(env_var, default_value \\ "{}") do
     env_var
     |> safe_get_env(default_value)
-    |> Jason.decode!()
+    |> JSON.decode!()
   rescue
     err -> raise "Invalid JSON in environment variable #{env_var}: #{inspect(err)}"
   end
@@ -359,7 +393,7 @@ defmodule ConfigHelper do
     with {:ok, map} <-
            env_var
            |> safe_get_env(default_value)
-           |> Jason.decode() do
+           |> JSON.decode() do
       for {key, value} <- map, into: %{}, do: {String.to_atom(key), value}
     else
       {:error, error} -> raise "Invalid JSON in environment variable #{env_var}: #{inspect(error)}"
@@ -387,23 +421,49 @@ defmodule ConfigHelper do
     end
   end
 
-  @spec parse_url_env_var(String.t(), boolean()) :: String.t() | nil
+  @doc """
+  Parses a comma-separated list of address hashes, downcased, raising on an
+  entry that is not a `0x`-prefixed 20-byte hex string so that a typo fails at
+  boot instead of on the first query that uses the list.
+  """
+  @spec parse_address_list_env_var(String.t()) :: [String.t()]
+  def parse_address_list_env_var(env_var) do
+    addresses = env_var |> parse_list_env_var("") |> Enum.map(&String.trim/1)
+
+    case Enum.reject(addresses, &Regex.match?(~r/^0x[0-9a-f]{40}$/, &1)) do
+      [] -> addresses
+      invalid -> raise "Invalid address hash(es) in #{env_var}: #{Enum.join(invalid, ", ")}"
+    end
+  end
+
+  @spec parse_url_env_var(String.t(), String.t() | nil, boolean()) :: String.t() | nil
   def parse_url_env_var(env_var, default_value \\ nil, trailing_slash_needed? \\ false) do
-    with url when not is_nil(url) <- safe_get_env(env_var, default_value),
+    with url when url != "" <- safe_get_env(env_var, default_value),
+         true <- valid_url?(url),
          url <- String.trim_trailing(url, "/"),
-         true <- url != "",
          {url, true} <- {url, trailing_slash_needed?} do
       url <> "/"
     else
       {url, false} ->
         url
 
-      false ->
+      _ ->
         default_value
-
-      nil ->
-        nil
     end
+  end
+
+  @spec safe_get_env(String.t(), any()) :: String.t()
+  def safe_get_env(env_var, default_value) do
+    env_var
+    |> System.get_env(default_value)
+    |> case do
+      "" -> default_value
+      value -> value
+    end
+    |> then(fn
+      nil -> ""
+      value -> to_string(value)
+    end)
   end
 
   @supported_chain_identities %{
@@ -411,10 +471,10 @@ defmodule ConfigHelper do
     "arbitrum" => :arbitrum,
     "arc" => :arc,
     "blackfort" => :blackfort,
+    "eden" => :eden,
     "ethereum" => :ethereum,
     "filecoin" => :filecoin,
     "optimism" => :optimism,
-    "polygon_zkevm" => :polygon_zkevm,
     "rsk" => :rsk,
     "scroll" => :scroll,
     "shibarium" => :shibarium,
@@ -538,36 +598,9 @@ defmodule ConfigHelper do
     end
   end
 
-  @doc """
-    Parses and validates a microservice URL from an environment variable, removing any trailing slash.
-
-    ## Parameters
-    - `env_name`: The name of the environment variable containing the URL
-
-    ## Returns
-    - The validated URL string with any trailing slash removed
-    - `nil` if the URL is invalid or missing required components
-  """
-  @spec parse_microservice_url(String.t()) :: String.t() | nil
-  def parse_microservice_url(env_name) do
-    url = System.get_env(env_name)
-
-    cond do
-      not valid_url?(url) ->
-        nil
-
-      String.ends_with?(url, "/") ->
-        url
-        |> String.slice(0..(String.length(url) - 2))
-
-      true ->
-        url
-    end
-  end
-
   # Validates if the given string is a valid URL by checking if it has both scheme (like http,
   # https, ftp) and host components.
-  @spec valid_url?(String.t()) :: boolean()
+  @spec valid_url?(term()) :: boolean()
   defp valid_url?(string) when is_binary(string) do
     uri = URI.parse(string)
 

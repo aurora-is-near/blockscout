@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Optimism do
   @moduledoc """
   Contains common functions for Optimism* fetchers.
@@ -18,14 +19,13 @@ defmodule Indexer.Fetcher.Optimism do
 
   alias EthereumJSONRPC.Block.{ByHash, ByNumber}
   alias EthereumJSONRPC.{Blocks, Contract}
-  alias Explorer.Application.Constants
   alias Explorer.Chain.Cache.ChainId
   alias Explorer.Chain.Cache.Counters.LastFetchedCounter
-  alias Explorer.Chain.Optimism.Withdrawal
-  alias Explorer.Chain.RollupReorgMonitorQueue
+  alias Explorer.Chain.Optimism.SuperchainConfig
   alias Explorer.Repo
   alias Indexer.Fetcher.RollupL1ReorgMonitor
   alias Indexer.Helper
+  alias Indexer.RollupReorgMonitorQueue
 
   @empty_hash "0x0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -109,13 +109,13 @@ defmodule Indexer.Fetcher.Optimism do
       end
 
     optimism_env = Application.get_all_env(:indexer)[__MODULE__]
-    system_config = optimism_env[:optimism_l1_system_config]
+    system_config = SuperchainConfig.optimism_l1_system_config_contract()
     optimism_l1_rpc = l1_rpc_url()
 
     with {:system_config_valid, true} <- {:system_config_valid, Helper.address_correct?(system_config)},
          _ <- RollupL1ReorgMonitor.wait_for_start(caller),
          {:rpc_l1_undefined, false} <- {:rpc_l1_undefined, is_nil(optimism_l1_rpc)},
-         json_rpc_named_arguments = Helper.json_rpc_named_arguments(optimism_l1_rpc),
+         json_rpc_named_arguments = Helper.l1_json_rpc_named_arguments(optimism_l1_rpc),
          {optimism_portal, start_block_l1} <- read_system_config(system_config, json_rpc_named_arguments),
          {:contract_is_valid, true} <-
            {:contract_is_valid, caller != Indexer.Fetcher.Optimism.OutputRoot or Helper.address_correct?(output_oracle)},
@@ -190,12 +190,13 @@ defmodule Indexer.Fetcher.Optimism do
   end
 
   @doc """
-    Reads some public getters of SystemConfig contract and returns retrieved values.
-    Gets `OptimismPortal` contract address from the `SystemConfig` contract and
-    the number of a start block (from which all Optimism fetchers should start).
+    Returns `OptimismPortal` contract address and the number of a start block
+    (from which all Optimism fetchers should start).
 
-    If SystemConfig has obsolete implementation, the values are fallen back from the corresponding
-    env variables (INDEXER_OPTIMISM_L1_PORTAL_CONTRACT and INDEXER_OPTIMISM_L1_START_BLOCK).
+    The configured values (`INDEXER_OPTIMISM_L1_PORTAL_CONTRACT` and `INDEXER_OPTIMISM_L1_START_BLOCK`
+    env variables, or the corresponding Superchain config values) always take priority. Only the values
+    which are not configured are read from the `optimismPortal()` and `startBlock()` public getters
+    of the `SystemConfig` contract. The RPC call is skipped when both values are configured.
 
     ## Parameters
     - `contract_address`: An address of SystemConfig contract.
@@ -207,6 +208,31 @@ defmodule Indexer.Fetcher.Optimism do
   """
   @spec read_system_config(binary(), list()) :: {binary(), non_neg_integer()} | nil
   def read_system_config(contract_address, json_rpc_named_arguments) do
+    configured_portal = SuperchainConfig.optimism_l1_portal_contract()
+    configured_start_block = positive_integer_or_nil(SuperchainConfig.optimism_l1_batch_start_block())
+
+    {optimism_portal, start_block} =
+      if Helper.address_correct?(configured_portal) and not is_nil(configured_start_block) do
+        {configured_portal, configured_start_block}
+      else
+        {portal_from_chain, start_block_from_chain} =
+          read_system_config_getters(contract_address, json_rpc_named_arguments)
+
+        optimism_portal = if Helper.address_correct?(configured_portal), do: configured_portal, else: portal_from_chain
+
+        {optimism_portal, configured_start_block || start_block_from_chain}
+      end
+
+    if Helper.address_correct?(optimism_portal) and !is_nil(start_block) do
+      {String.downcase(optimism_portal), start_block}
+    end
+  end
+
+  # Reads the `optimismPortal()` and `startBlock()` public getters of the SystemConfig contract.
+  # Returns `{portal, start_block}` where each element is `nil` when it cannot be read
+  # (e.g. the getter is absent in an obsolete SystemConfig implementation or the request fails).
+  @spec read_system_config_getters(binary(), list()) :: {binary() | nil, non_neg_integer() | nil}
+  defp read_system_config_getters(contract_address, json_rpc_named_arguments) do
     requests = [
       # optimismPortal() public getter
       Contract.eth_call_request("0x0a49cb03", contract_address, 0, nil, nil),
@@ -216,53 +242,34 @@ defmodule Indexer.Fetcher.Optimism do
 
     error_message = &"Cannot call public getters of SystemConfig. Error: #{inspect(&1)}"
 
-    env = Application.get_all_env(:indexer)[__MODULE__]
-    fallback_start_block = env[:start_block_l1]
-
-    {optimism_portal, start_block} =
-      case Helper.repeated_call(
-             &json_rpc/2,
-             [requests, json_rpc_named_arguments],
-             error_message,
-             Helper.finite_retries_number()
-           ) do
-        {:ok, responses} ->
-          optimism_portal_result = Map.get(Enum.at(responses, 0), :result)
-
-          optimism_portal =
-            with {:nil_result, true, _} <- {:nil_result, is_nil(optimism_portal_result), optimism_portal_result},
-                 {:fallback_defined, true} <- {:fallback_defined, Helper.address_correct?(env[:portal])} do
-              env[:portal]
-            else
-              {:nil_result, false, portal} ->
-                "0x000000000000000000000000" <> optimism_portal = portal
-                "0x" <> optimism_portal
-
-              {:fallback_defined, false} ->
-                nil
-            end
-
-          start_block =
-            responses
-            |> Enum.at(1)
-            |> Map.get(:result, fallback_start_block)
-            |> quantity_to_integer()
-
-          if not is_nil(optimism_portal) do
-            # we save the OptimismPortal contract address to use it in other modules (e.g. by `BlockScoutWeb.API.V2.OptimismView`)
-            Constants.set_constant_value(Withdrawal.portal_contract_address_constant(), optimism_portal)
+    case Helper.repeated_call(
+           &json_rpc/2,
+           [requests, json_rpc_named_arguments],
+           error_message,
+           Helper.finite_retries_number()
+         ) do
+      {:ok, responses} ->
+        optimism_portal =
+          case Map.get(Enum.at(responses, 0), :result) do
+            "0x000000000000000000000000" <> portal -> "0x" <> portal
+            _ -> nil
           end
 
-          {optimism_portal, start_block}
+        start_block =
+          responses
+          |> Enum.at(1)
+          |> Map.get(:result)
+          |> quantity_to_integer()
 
-        _ ->
-          {env[:portal], fallback_start_block}
-      end
+        {optimism_portal, start_block}
 
-    if Helper.address_correct?(optimism_portal) and !is_nil(start_block) do
-      {String.downcase(optimism_portal), start_block}
+      _ ->
+        {nil, nil}
     end
   end
+
+  defp positive_integer_or_nil(value) when is_integer(value) and value > 0, do: value
+  defp positive_integer_or_nil(_), do: nil
 
   @doc """
     Returns L1 RPC URL for an OP module.
@@ -281,8 +288,7 @@ defmodule Indexer.Fetcher.Optimism do
   """
   @spec requires_l1_reorg_monitor?() :: boolean()
   def requires_l1_reorg_monitor? do
-    optimism_config = Application.get_all_env(:indexer)[__MODULE__]
-    not is_nil(optimism_config[:optimism_l1_system_config])
+    not is_nil(SuperchainConfig.optimism_l1_system_config_contract())
   end
 
   @doc """
@@ -404,17 +410,16 @@ defmodule Indexer.Fetcher.Optimism do
                           created due to reorg from the corresponding table.
     - `json_rpc_named_arguments`: Configuration parameters for the JSON RPC connection.
                                   Used to get transaction info by its hash from the RPC node.
-                                  Can be `nil` if the transaction info is not needed.
     - `counter_type`: Name of a record in the `last_fetched_counters` table to read the last known block hash from.
 
     ## Returns
     - A tuple `{last_block_number, last_transaction_hash, last_transaction}` where
       `last_block_number` is the last block number found in the corresponding table (0 if not found),
       `last_transaction_hash` is the last transaction hash found in the corresponding table (nil if not found),
-      `last_transaction` is the transaction info got from the RPC (nil if not found or not needed).
+      `last_transaction` is the transaction info got from the RPC (nil if not found).
     - A tuple `{:error, message}` in case the `eth_getTransactionByHash` RPC request failed.
   """
-  @spec get_last_item(:L1 | :L2, function(), function(), EthereumJSONRPC.json_rpc_named_arguments() | nil, binary()) ::
+  @spec get_last_item(:L1 | :L2, function(), function(), EthereumJSONRPC.json_rpc_named_arguments(), binary()) ::
           {non_neg_integer(), binary() | nil, map() | nil} | {:error, any()}
   def get_last_item(layer, last_block_number_query_fun, remove_query_fun, json_rpc_named_arguments, counter_type)
       when is_function(last_block_number_query_fun, 0) and is_function(remove_query_fun, 1) do
@@ -427,17 +432,12 @@ defmodule Indexer.Fetcher.Optimism do
         |> Kernel.||({0, nil})
 
       with {:empty_hash, false} <- {:empty_hash, is_nil(last_transaction_hash)},
-           {:empty_json_rpc_named_arguments, false} <-
-             {:empty_json_rpc_named_arguments, is_nil(json_rpc_named_arguments)},
            {:ok, last_transaction} <- Helper.get_transaction_by_hash(last_transaction_hash, json_rpc_named_arguments),
            {:empty_transaction, false} <- {:empty_transaction, is_nil(last_transaction)} do
         {last_block_number, last_transaction_hash, last_transaction}
       else
         {:empty_hash, true} ->
           {last_block_number, nil, nil}
-
-        {:empty_json_rpc_named_arguments, true} ->
-          {last_block_number, last_transaction_hash, nil}
 
         {:error, _} = error ->
           error
@@ -521,7 +521,7 @@ defmodule Indexer.Fetcher.Optimism do
   def handle_reorgs_queue(module, handle_reorg_func) do
     reorg_block_number =
       Enum.reduce_while(Stream.iterate(0, &(&1 + 1)), nil, fn _i, acc ->
-        number = RollupReorgMonitorQueue.reorg_block_pop(module)
+        number = RollupReorgMonitorQueue.pop(module)
 
         if is_nil(number) do
           {:halt, acc}
@@ -549,7 +549,7 @@ defmodule Indexer.Fetcher.Optimism do
   @spec handle_realtime_l2_reorg(non_neg_integer(), module()) :: any()
   def handle_realtime_l2_reorg(reorg_block_number, module) do
     Logger.warning("L2 reorg was detected at block #{reorg_block_number}.", fetcher: module.fetcher_name())
-    RollupReorgMonitorQueue.reorg_block_push(reorg_block_number, module)
+    RollupReorgMonitorQueue.push(reorg_block_number, module)
   end
 
   @doc """

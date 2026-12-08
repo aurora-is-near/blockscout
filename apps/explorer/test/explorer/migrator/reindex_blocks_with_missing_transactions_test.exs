@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.ReindexBlocksWithMissingTransactionsTest do
   use Explorer.DataCase, async: false
 
@@ -25,17 +26,21 @@ defmodule Explorer.Migrator.ReindexBlocksWithMissingTransactionsTest do
   end
 
   test "Reindex blocks with missing transactions" do
+    # The migrator walks every block number from the chain's max down to 0, one
+    # number per iteration with batch_size: 1 and concurrency: 1. Pinning the
+    # blocks to low explicit numbers keeps that walk short regardless of how far
+    # the global `block_number` factory sequence has advanced in this test run.
     %{block: %{number: block_number_correct}} =
       :transaction
       |> insert()
-      |> with_block()
+      |> with_block(insert(:block, number: 1))
 
     correct_block_number_quantity = EthereumJSONRPC.integer_to_quantity(block_number_correct)
 
     %{block: %{number: block_number_incorrect}} =
       :transaction
       |> insert()
-      |> with_block()
+      |> with_block(insert(:block, number: 2))
 
     incorrect_block_number_quantity = EthereumJSONRPC.integer_to_quantity(block_number_incorrect)
 
@@ -65,13 +70,16 @@ defmodule Explorer.Migrator.ReindexBlocksWithMissingTransactionsTest do
 
     ReindexBlocksWithMissingTransactions.start_link([])
 
-    wait_for_results(fn ->
-      Repo.one!(
-        from(ms in MigrationStatus,
-          where: ms.migration_name == ^"reindex_blocks_with_missing_transactions" and ms.status == "completed"
+    wait_for_results(
+      fn ->
+        Repo.one!(
+          from(ms in MigrationStatus,
+            where: ms.migration_name == ^"reindex_blocks_with_missing_transactions" and ms.status == "completed"
+          )
         )
-      )
-    end)
+      end,
+      60
+    )
 
     assert %{consensus: true, refetch_needed: false} = Repo.get_by(Block, number: block_number_correct)
     assert %{consensus: true, refetch_needed: true} = Repo.get_by(Block, number: block_number_incorrect)

@@ -1,4 +1,4 @@
-FROM hexpm/elixir:1.19.4-erlang-27.3.4.6-alpine-3.22.2 AS builder-deps
+FROM hexpm/elixir:1.20.5-erlang-29.1.2-alpine-3.24.3 AS builder-deps
 
 WORKDIR /app
 
@@ -65,7 +65,7 @@ RUN mkdir -p /opt/release && \
     mv _build/${MIX_ENV}/rel/blockscout /opt/release
 
 ##############################################################
-FROM hexpm/elixir:1.19.4-erlang-27.3.4.6-alpine-3.22.2
+FROM hexpm/elixir:1.20.5-erlang-29.1.2-alpine-3.24.3
 
 WORKDIR /app
 

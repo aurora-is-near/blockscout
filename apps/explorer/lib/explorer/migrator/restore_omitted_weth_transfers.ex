@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.RestoreOmittedWETHTransfers do
   @moduledoc """
   Inserts missed WETH token transfers
@@ -16,6 +17,8 @@ defmodule Explorer.Migrator.RestoreOmittedWETHTransfers do
   @enqueue_busy_waiting_timeout 500
   @migration_timeout 250
   @migration_name "restore_omitted_weth_transfers"
+
+  def migration_name, do: @migration_name
 
   def start_link(_) do
     GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
@@ -168,19 +171,18 @@ defmodule Explorer.Migrator.RestoreOmittedWETHTransfers do
   defp migrate_batch(batch) do
     {token_transfers, token_balances} =
       batch
+      |> Log.preload_block()
+      |> Log.preload_transaction()
+      |> Log.preload_address()
+      |> Log.prepare_data()
+      |> Log.prepare_first_topic()
       |> Enum.map(fn log ->
         with %{second_topic: second_topic, third_topic: nil, fourth_topic: nil, data: data}
              when not is_nil(second_topic) <-
                log,
              [amount] <- Helper.decode_data(data, [{:uint, 256}]) do
           {from_address_hash, to_address_hash, balance_address_hash} =
-            if log.first_topic == TokenTransfer.weth_deposit_signature() do
-              to_address_hash = Helper.truncate_address_hash(to_string(second_topic))
-              {burn_address_hash_string(), to_address_hash, to_address_hash}
-            else
-              from_address_hash = Helper.truncate_address_hash(to_string(second_topic))
-              {from_address_hash, burn_address_hash_string(), from_address_hash}
-            end
+            determine_weth_address_hashes(log, second_topic)
 
           token_transfer = %{
             amount: Decimal.new(amount || 0),
@@ -240,6 +242,16 @@ defmodule Explorer.Migrator.RestoreOmittedWETHTransfers do
     end
   end
 
+  defp determine_weth_address_hashes(log, second_topic) do
+    if log.first_topic == TokenTransfer.weth_deposit_signature() do
+      to_address_hash = Helper.truncate_address_hash(to_string(second_topic))
+      {burn_address_hash_string(), to_address_hash, to_address_hash}
+    else
+      from_address_hash = Helper.truncate_address_hash(to_string(second_topic))
+      {from_address_hash, burn_address_hash_string(), from_address_hash}
+    end
+  end
+
   defp run_task(batch) do
     Task.Supervisor.async_nolink(Explorer.WETHMigratorSupervisor, fn ->
       migrate_batch(batch)
@@ -248,7 +260,7 @@ defmodule Explorer.Migrator.RestoreOmittedWETHTransfers do
 
   defp check_token_types(token_address_hashes) do
     token_address_hashes
-    |> Chain.get_token_types()
+    |> Token.get_token_types()
     |> Enum.reduce(true, fn {token_hash, token_type}, acc ->
       if token_type == "ERC-20" do
         acc

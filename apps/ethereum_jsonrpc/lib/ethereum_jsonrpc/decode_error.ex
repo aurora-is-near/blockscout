@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule EthereumJSONRPC.DecodeError do
   @moduledoc """
   An error has occurred decoding the response to an `EthereumJSONRPC.json_rpc` request.
   """
 
   @enforce_keys [:request, :response]
-  defexception [:request, :response]
+  defexception [:request, :response, hide_url: false]
 
   defmodule Request do
     @moduledoc """
@@ -54,7 +55,7 @@ defmodule EthereumJSONRPC.DecodeError do
         result
       end
 
-    hide_url = Map.get(decode_error, :hide_url, false)
+    hide_url = decode_error.hide_url
 
     """
     Failed to decode Ethereum JSONRPC response:

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
   @moduledoc """
   Exports token transfers to a csv file.
@@ -12,19 +13,21 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
     ]
 
   alias Explorer.Chain.{Address, DenormalizationHelper, Hash, TokenTransfer, Transaction}
-  alias Explorer.Chain.CsvExport.Helper
+  alias Explorer.Chain.CsvExport.{AsyncHelper, Helper}
+  alias Explorer.Chain.Token.UIMultiplierChange
   alias Explorer.Helper, as: ExplorerHelper
   alias Explorer.{PagingOptions, Repo}
 
   @spec export(Hash.Address.t(), String.t(), String.t(), Keyword.t(), String.t() | nil, String.t() | nil) ::
           Enumerable.t()
-  def export(address_hash, from_period, to_period, options, filter_type \\ nil, filter_value \\ nil) do
+  def export(address_hash, from_period, to_period, options, filter_type, filter_value) do
     {from_block, to_block} = Helper.block_from_period(from_period, to_period)
 
     paging_options = %PagingOptions{Helper.paging_options() | asc_order: true}
 
     address_hash
     |> fetch_all_token_transfers(from_block, to_block, filter_type, filter_value, paging_options, options)
+    |> UIMultiplierChange.put_ui_multipliers()
     |> to_csv_format(address_hash)
     |> Helper.dump_to_stream()
   end
@@ -45,6 +48,7 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
       |> Keyword.put(:to_block, to_block)
       |> Keyword.put(:filter_type, filter_type)
       |> Keyword.put(:filter_value, filter_value)
+      |> Keyword.put(:timeout, AsyncHelper.db_timeout())
 
     address_hash_to_token_transfers_including_contract(address_hash, options)
   end
@@ -62,6 +66,7 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
       "TokenSymbol",
       "TokenDecimals",
       "TokensTransferred",
+      "UIMultiplier",
       "TransactionFee",
       "Status",
       "ErrCode"
@@ -82,6 +87,10 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
           token_transfer.token.symbol,
           token_transfer.token.decimals,
           token_transfer.amount,
+          # amounts are exported raw, `TokenDecimals` and `UIMultiplier` being
+          # the separate columns they are displayed through, so that the export
+          # loses nothing
+          token_transfer.ui_multiplier,
           fee(token_transfer.transaction),
           token_transfer.transaction.status,
           token_transfer.transaction.error
@@ -113,6 +122,7 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
   @spec address_hash_to_token_transfers_including_contract(Hash.Address.t(), Keyword.t()) :: [TokenTransfer.t()]
   def address_hash_to_token_transfers_including_contract(address_hash, options \\ []) do
     paging_options = Keyword.get(options, :paging_options, Helper.default_paging_options())
+    timeout = Keyword.get(options, :timeout)
 
     case paging_options do
       %PagingOptions{key: {0, 0}} ->
@@ -134,7 +144,7 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
         |> handle_token_transfer_paging_options(paging_options)
         |> preload(^DenormalizationHelper.extend_transaction_preload([:transaction]))
         |> preload(:token)
-        |> Repo.replica().all()
+        |> Repo.replica().all(ExplorerHelper.maybe_timeout(timeout))
     end
   end
 

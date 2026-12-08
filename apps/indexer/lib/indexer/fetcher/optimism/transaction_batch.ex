@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Optimism.TransactionBatch do
   @moduledoc """
     Fills op_transaction_batches, op_frame_sequence, and op_frame_sequence_blobs DB tables.
@@ -32,13 +33,16 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
   alias EthereumJSONRPC.Block.ByHash
   alias EthereumJSONRPC.{Blocks, Contract}
   alias Explorer.{Chain, Repo}
-  alias Explorer.Chain.{Block, Hash, RollupReorgMonitorQueue}
+  alias Explorer.Chain.{Block, Hash}
   alias Explorer.Chain.Events.Publisher
   alias Explorer.Chain.Optimism.{FrameSequence, FrameSequenceBlob}
+  alias Explorer.Chain.Optimism.SuperchainConfig
   alias Explorer.Chain.Optimism.TransactionBatch, as: OptimismTransactionBatch
-  alias Indexer.Fetcher.{Optimism, RollupL1ReorgMonitor}
+  alias Indexer.Fetcher.Optimism
+  alias Indexer.Fetcher.RollupL1ReorgMonitor
   alias Indexer.Helper
   alias Indexer.Prometheus.Instrumenter
+  alias Indexer.RollupReorgMonitorQueue
   alias Varint.LEB128
 
   @fetcher_name :optimism_transaction_batches
@@ -81,18 +85,19 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
         %{json_rpc_named_arguments_l2: json_rpc_named_arguments_l2} = state
       ) do
     env = Application.get_all_env(:indexer)[__MODULE__]
+    genesis_block_l2 = SuperchainConfig.optimism_l2_batch_genesis_block_number()
 
     optimism_env = Application.get_all_env(:indexer)[Indexer.Fetcher.Optimism]
-    system_config = optimism_env[:optimism_l1_system_config]
+    system_config = SuperchainConfig.optimism_l1_system_config_contract()
     optimism_l1_rpc = l1_rpc_url()
 
     with {:system_config_valid, true} <-
            {:system_config_valid, Helper.address_correct?(system_config)},
          {:genesis_block_l2_invalid, false} <-
-           {:genesis_block_l2_invalid, is_nil(env[:genesis_block_l2]) or env[:genesis_block_l2] < 0},
+           {:genesis_block_l2_invalid, is_nil(genesis_block_l2) or genesis_block_l2 < 0},
          _ <- RollupL1ReorgMonitor.wait_for_start(__MODULE__),
          {:rpc_l1_undefined, false} <- {:rpc_l1_undefined, is_nil(optimism_l1_rpc)},
-         json_rpc_named_arguments = Helper.json_rpc_named_arguments(optimism_l1_rpc),
+         json_rpc_named_arguments = Helper.l1_json_rpc_named_arguments(optimism_l1_rpc),
          {:system_config_read, {start_block_l1, batch_inbox, batch_submitter}} <-
            {:system_config_read, read_system_config(system_config, json_rpc_named_arguments)},
          {:batch_inbox_valid, true} <- {:batch_inbox_valid, Helper.address_correct?(batch_inbox)},
@@ -133,13 +138,14 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
          batch_submitter: batch_submitter,
          eip4844_blobs_api_url: Helper.trim_url(env[:eip4844_blobs_api_url]),
          celestia_blobs_api_url: Helper.trim_url(env[:celestia_blobs_api_url]),
+         eigenda_blobs_api_url: Helper.trim_url(env[:eigenda_blobs_api_url]),
          alt_da_server_url: Helper.trim_url(env[:alt_da_server_url]),
          block_check_interval: block_check_interval,
          start_block: start_block,
          end_block: last_safe_block,
          chunk_size: chunk_size,
          incomplete_channels: %{},
-         genesis_block_l2: env[:genesis_block_l2],
+         genesis_block_l2: genesis_block_l2,
          block_duration: optimism_env[:block_duration],
          json_rpc_named_arguments: json_rpc_named_arguments,
          json_rpc_named_arguments_l2: json_rpc_named_arguments_l2,
@@ -217,6 +223,7 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
   # - `batch_submitter`: L1 address which sends L1 batch transactions to the `batch_inbox`
   # - `eip4844_blobs_api_url`: URL of Blockscout Blobs API to get EIP-4844 blobs
   # - `celestia_blobs_api_url`: URL of the server where Celestia blobs can be read from
+  # - `eigenda_blobs_api_url`: URL of the server where EigenDA blobs can be read from
   # - `alt_da_server_url`: URL of Alt-DA server where keccak commitment data can be read from
   # - `block_check_interval`: time interval for checking latest block number
   # - `start_block`: start block number of the block range
@@ -236,6 +243,7 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
           batch_submitter: batch_submitter,
           eip4844_blobs_api_url: eip4844_blobs_api_url,
           celestia_blobs_api_url: celestia_blobs_api_url,
+          eigenda_blobs_api_url: eigenda_blobs_api_url,
           alt_da_server_url: alt_da_server_url,
           block_check_interval: block_check_interval,
           start_block: start_block,
@@ -279,7 +287,7 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
                 {genesis_block_l2, block_duration},
                 incomplete_channels_acc,
                 {json_rpc_named_arguments, json_rpc_named_arguments_l2},
-                {eip4844_blobs_api_url, celestia_blobs_api_url, alt_da_server_url, chain_id_l1},
+                {eip4844_blobs_api_url, celestia_blobs_api_url, eigenda_blobs_api_url, alt_da_server_url, chain_id_l1},
                 Helper.infinite_retries_number()
               )
 
@@ -332,7 +340,7 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
             {incomplete_channels_acc, nil}
           end
 
-        reorg_block = RollupReorgMonitorQueue.reorg_block_pop(__MODULE__)
+        reorg_block = RollupReorgMonitorQueue.pop(__MODULE__)
 
         if !is_nil(reorg_block) && reorg_block > 0 do
           new_incomplete_channels = handle_l1_reorg(reorg_block, new_incomplete_channels)
@@ -582,44 +590,51 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
        ) do
     blob_versioned_hashes
     |> Enum.reduce([], fn blob_hash, inputs_acc ->
-      with {:ok, response} <- Helper.http_get_request(blobs_api_url <> "/" <> blob_hash),
-           blob_data = Map.get(response, "blob_data"),
-           false <- is_nil(blob_data) do
-        # read the data from Blockscout API
-        decoded =
-          blob_data
-          |> hash_to_binary()
-          |> OptimismTransactionBatch.decode_eip4844_blob()
-
-        if is_nil(decoded) do
-          Logger.warning("Cannot decode the blob #{blob_hash} taken from the Blockscout Blobs API.")
-
-          inputs_acc
-        else
-          Logger.info(
-            "The input for transaction #{transaction_hash} is taken from the Blockscout Blobs API. Blob hash: #{blob_hash}"
-          )
-
-          input = %{
-            bytes: decoded,
-            eip4844_blob_hash: blob_hash
-          }
-
-          [input | inputs_acc]
-        end
-      else
-        _ ->
-          # read the data from the fallback source (beacon node)
-          eip4844_blobs_to_inputs_from_fallback(
-            transaction_hash,
-            blob_hash,
-            block_timestamp,
-            inputs_acc,
-            chain_id_l1
-          )
-      end
+      process_blob(blob_hash, transaction_hash, block_timestamp, inputs_acc, blobs_api_url, chain_id_l1)
     end)
     |> Enum.reverse()
+  end
+
+  defp process_blob(blob_hash, transaction_hash, block_timestamp, inputs_acc, blobs_api_url, chain_id_l1) do
+    with {:ok, response} <- Helper.http_get_request(blobs_api_url <> "/" <> blob_hash),
+         blob_data = Map.get(response, "blob_data"),
+         false <- is_nil(blob_data) do
+      decode_and_process_blob(blob_data, blob_hash, transaction_hash, inputs_acc)
+    else
+      _ ->
+        # read the data from the fallback source (beacon node)
+        eip4844_blobs_to_inputs_from_fallback(
+          transaction_hash,
+          blob_hash,
+          block_timestamp,
+          inputs_acc,
+          chain_id_l1
+        )
+    end
+  end
+
+  defp decode_and_process_blob(blob_data, blob_hash, transaction_hash, inputs_acc) do
+    # read the data from Blockscout API
+    decoded =
+      blob_data
+      |> hash_to_binary()
+      |> OptimismTransactionBatch.decode_eip4844_blob()
+
+    if is_nil(decoded) do
+      Logger.warning("Cannot decode the blob #{blob_hash} taken from the Blockscout Blobs API.")
+      inputs_acc
+    else
+      Logger.info(
+        "The input for transaction #{transaction_hash} is taken from the Blockscout Blobs API. Blob hash: #{blob_hash}"
+      )
+
+      input = %{
+        bytes: decoded,
+        eip4844_blob_hash: blob_hash
+      }
+
+      [input | inputs_acc]
+    end
   end
 
   defp eip4844_blobs_to_inputs_from_fallback(
@@ -738,6 +753,72 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
     []
   end
 
+  # Gets EigenDA blob data & metadata by L1 transaction input (encoding blob's certificate).
+  # The data is read from the remote `da-indexer` service.
+  #
+  # ## Parameters
+  # - `transaction_input`: The contents of transaction `input` field.
+  # - `offset`: Offset (in bytes) within the `transaction_input` where blob's certificate is encoded.
+  # - `transaction_hash`: The L1 transaction hash for logging purposes.
+  # - `blobs_api_url`: The URL to `da-indexer` API.
+  #
+  # ## Returns
+  # - A list with a map containing blob's data and certificate.
+  # - An empty list in case of an error (`da-indexer` didn't respond, URL is not defined, or transaction input is incorrect).
+  @spec eigenda_blob_to_input(binary(), non_neg_integer(), String.t(), String.t()) :: [
+          %{:bytes => binary(), :eigenda_cert => binary()}
+        ]
+  defp eigenda_blob_to_input("0x" <> transaction_input, offset, transaction_hash, blobs_api_url) do
+    transaction_input
+    |> Base.decode16!(case: :mixed)
+    |> eigenda_blob_to_input(offset, transaction_hash, blobs_api_url)
+  end
+
+  defp eigenda_blob_to_input(transaction_input, offset, transaction_hash, blobs_api_url) when blobs_api_url != "" do
+    <<_::binary-size(^offset), cert::binary>> = transaction_input
+
+    url = blobs_api_url <> "/0x" <> Base.encode16(cert, case: :lower)
+
+    url_with_proxy =
+      case Application.get_all_env(:indexer)[__MODULE__][:eigenda_proxy_base_url] do
+        nil ->
+          url
+
+        eigenda_proxy_base_url ->
+          url <> "?proxyBaseUrl=" <> Helper.trim_url(eigenda_proxy_base_url)
+      end
+
+    with {:ok, response} <- Helper.http_get_request(url_with_proxy),
+         data = Map.get(response, "data"),
+         true <- !is_nil(data),
+         data_binary = hash_to_binary(data),
+         true <- byte_size(data_binary) > 0 do
+      [
+        %{
+          bytes: data_binary,
+          eigenda_cert: cert
+        }
+      ]
+    else
+      false ->
+        Logger.error("EigenDA Proxy server response is empty for the request #{url_with_proxy}")
+
+        []
+
+      _ ->
+        Logger.warning("Transaction hash: #{transaction_hash}")
+        []
+    end
+  end
+
+  defp eigenda_blob_to_input(_transaction_input, _offset, _transaction_hash, "") do
+    Logger.error(
+      "Cannot read EigenDA blobs from the server as the API URL is not defined. Please, check INDEXER_OPTIMISM_L1_BATCH_EIGENDA_BLOBS_API_URL env variable."
+    )
+
+    []
+  end
+
   # Gets Alt-DA data & commitment hash by L1 transaction input (encoding the commitment).
   # The data is then read from the remote DA server.
   #
@@ -807,7 +888,7 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
          {genesis_block_l2, block_duration},
          incomplete_channels,
          json_rpc_named_arguments_l2,
-         {eip4844_blobs_api_url, celestia_blobs_api_url, alt_da_server_url, chain_id_l1}
+         {eip4844_blobs_api_url, celestia_blobs_api_url, eigenda_blobs_api_url, alt_da_server_url, chain_id_l1}
        ) do
     transactions_filtered
     |> Enum.reduce({:ok, incomplete_channels, [], [], []}, fn transaction,
@@ -830,6 +911,10 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
           commitment_alt_da_signature(transaction.input) == 0x01010C ->
             # this is Celestia DA transaction, so we get the data from Celestia blob
             celestia_blob_to_input(transaction.input, 3, transaction.hash, celestia_blobs_api_url)
+
+          commitment_alt_da_signature(transaction.input) == 0x010100 ->
+            # this is Eigen DA transaction, so we get the data from EigenDA blob
+            eigenda_blob_to_input(transaction.input, 3, transaction.hash, eigenda_blobs_api_url)
 
           commitment_alt_da_signature(transaction.input) == 0x0100 ->
             # this is Alt-DA transaction with a keccak commitment, so we get the data from a DA server
@@ -891,6 +976,7 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
         transaction_hash: transaction.hash,
         eip4844_blob_hash: Map.get(input, :eip4844_blob_hash),
         celestia_blob_metadata: Map.get(input, :celestia_blob_metadata),
+        eigenda_cert: Map.get(input, :eigenda_cert),
         alt_da_commitment: Map.get(input, :alt_da_commitment)
       })
 
@@ -982,6 +1068,21 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
                     key: :crypto.hash(:sha256, height <> commitment),
                     type: :celestia,
                     metadata: frame.celestia_blob_metadata,
+                    l1_transaction_hash: frame.transaction_hash,
+                    l1_timestamp: frame.block_timestamp,
+                    frame_sequence_id: frame_sequence_id
+                  }
+                ]
+
+            !is_nil(Map.get(frame, :eigenda_cert)) ->
+              # credo:disable-for-next-line /Credo.Check.Refactor.AppendSingleItem/
+              new_blobs_acc ++
+                [
+                  %{
+                    id: next_blob_id,
+                    key: :crypto.hash(:sha256, frame.eigenda_cert),
+                    type: :eigenda,
+                    metadata: %{cert: "0x" <> Base.encode16(frame.eigenda_cert, case: :lower)},
                     l1_transaction_hash: frame.transaction_hash,
                     l1_timestamp: frame.block_timestamp,
                     frame_sequence_id: frame_sequence_id
@@ -1464,8 +1565,18 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
   # Gets the number of a start block (from which this fetcher should start),
   # the inbox address, and the batcher (batch submitter) address.
   #
-  # If SystemConfig has obsolete implementation, the values are fallen back from the corresponding
-  # env variables (INDEXER_OPTIMISM_L1_START_BLOCK, INDEXER_OPTIMISM_L1_BATCH_INBOX, INDEXER_OPTIMISM_L1_BATCH_SUBMITTER).
+  # The configured values (INDEXER_OPTIMISM_L1_START_BLOCK, INDEXER_OPTIMISM_L1_BATCH_INBOX,
+  # INDEXER_OPTIMISM_L1_BATCH_SUBMITTER env variables, or the corresponding Superchain config values)
+  # always take precedence over the values read from the SystemConfig contract. This is needed when
+  # the on-chain SystemConfig `batchInbox` (or `batcherHash`) diverges from the address the batcher actually uses,
+  # e.g. during an inbox migration where the SystemConfig value is updated ahead of the batcher.
+  # The RPC call is skipped entirely when all three values are configured.
+  #
+  # Each getter is handled independently: only the values which are not configured are taken from the contract,
+  # and a getter which is unavailable (the call reverts or the whole request fails) leaves only its own value
+  # undefined. In particular, SystemConfig v4.0.0 (OP Stack Upgrade 20) removed the `batchInbox()` getter,
+  # so the inbox address must be configured for such chains, whereas `startBlock()` and `batcherHash()`
+  # are still readable.
   #
   # ## Parameters
   # - `contract_address`: An address of SystemConfig contract.
@@ -1477,62 +1588,95 @@ defmodule Indexer.Fetcher.Optimism.TransactionBatch do
   @spec read_system_config(String.t(), EthereumJSONRPC.json_rpc_named_arguments()) ::
           {non_neg_integer(), String.t(), String.t()} | nil
   defp read_system_config(contract_address, json_rpc_named_arguments) do
-    requests = [
-      # startBlock() public getter
-      Contract.eth_call_request("0x48cd4cb1", contract_address, 0, nil, nil),
-      # batchInbox() public getter
-      Contract.eth_call_request("0xdac6e63a", contract_address, 1, nil, nil),
-      # batcherHash() public getter
-      Contract.eth_call_request("0xe81b2c6d", contract_address, 2, nil, nil)
-    ]
+    start_block_request_id = 0
+    batch_inbox_request_id = 1
+    batch_submitter_request_id = 2
 
-    error_message = &"Cannot call public getters of SystemConfig. Error: #{inspect(&1)}"
+    # The SuperchainConfig getters already apply the env-over-TOML priority.
+    configured_start_block = positive_integer_or_nil(SuperchainConfig.optimism_l1_batch_start_block())
+    configured_inbox = SuperchainConfig.optimism_l1_batch_inbox()
+    configured_submitter = SuperchainConfig.optimism_l1_batch_submitter()
 
-    env = Application.get_all_env(:indexer)[__MODULE__]
-    fallback_start_block = Application.get_all_env(:indexer)[Indexer.Fetcher.Optimism][:start_block_l1]
+    result_by_id =
+      if all_system_config_values_configured?(configured_start_block, configured_inbox, configured_submitter) do
+        %{}
+      else
+        requests = [
+          # startBlock() public getter
+          Contract.eth_call_request("0x48cd4cb1", contract_address, start_block_request_id, nil, nil),
+          # batchInbox() public getter (removed in SystemConfig v4.0.0, so the call can revert)
+          Contract.eth_call_request("0xdac6e63a", contract_address, batch_inbox_request_id, nil, nil),
+          # batcherHash() public getter
+          Contract.eth_call_request("0xe81b2c6d", contract_address, batch_submitter_request_id, nil, nil)
+        ]
 
-    {start_block, batch_inbox, batch_submitter} =
-      case Helper.repeated_call(
-             &json_rpc/2,
-             [requests, json_rpc_named_arguments],
-             error_message,
-             Helper.finite_retries_number()
-           ) do
-        {:ok, responses} ->
-          start_block =
-            responses
-            |> Enum.at(0)
-            |> Map.get(:result, fallback_start_block)
-            |> quantity_to_integer()
-
-          inbox_result = Map.get(Enum.at(responses, 1), :result)
-          submitter_result = Map.get(Enum.at(responses, 2), :result)
-
-          {batch_inbox, batch_submitter} =
-            with {:nil_result, true, _, _} <-
-                   {:nil_result, is_nil(inbox_result) or is_nil(submitter_result), inbox_result, submitter_result},
-                 {:fallback_defined, true} <-
-                   {:fallback_defined,
-                    Helper.address_correct?(env[:inbox]) and Helper.address_correct?(env[:submitter])} do
-              {env[:inbox], env[:submitter]}
-            else
-              {:nil_result, false, inbox, submitter} ->
-                "0x000000000000000000000000" <> batch_inbox = inbox
-                "0x000000000000000000000000" <> batch_submitter = submitter
-                {"0x" <> batch_inbox, "0x" <> batch_submitter}
-
-              {:fallback_defined, false} ->
-                {nil, nil}
-            end
-
-          {start_block, batch_inbox, batch_submitter}
-
-        _ ->
-          {fallback_start_block, env[:inbox], env[:submitter]}
+        read_system_config_getters(requests, json_rpc_named_arguments)
       end
+
+    start_block = configured_start_block || quantity_to_integer(result_by_id[start_block_request_id])
+    batch_inbox = system_config_address(configured_inbox, result_by_id[batch_inbox_request_id])
+    batch_submitter = system_config_address(configured_submitter, result_by_id[batch_submitter_request_id])
+
+    log_missing_batch_inbox(batch_inbox, Map.has_key?(result_by_id, batch_submitter_request_id))
 
     if !is_nil(start_block) and Helper.address_correct?(batch_inbox) and Helper.address_correct?(batch_submitter) do
       {start_block, String.downcase(batch_inbox), String.downcase(batch_submitter)}
+    end
+  end
+
+  # Calls the given SystemConfig getters and returns a map of request id to getter result.
+  # The map is empty when the request fails. A reverted getter is present with a `nil` result.
+  @spec read_system_config_getters([map()], EthereumJSONRPC.json_rpc_named_arguments()) :: %{
+          non_neg_integer() => String.t() | nil
+        }
+  defp read_system_config_getters(requests, json_rpc_named_arguments) do
+    error_message = &"Cannot call public getters of SystemConfig. Error: #{inspect(&1)}"
+
+    case Helper.repeated_call(
+           &json_rpc/2,
+           [requests, json_rpc_named_arguments],
+           error_message,
+           Helper.finite_retries_number()
+         ) do
+      {:ok, responses} -> Map.new(responses, &{&1.id, Map.get(&1, :result)})
+      _ -> %{}
+    end
+  end
+
+  defp positive_integer_or_nil(value) when is_integer(value) and value > 0, do: value
+  defp positive_integer_or_nil(_), do: nil
+
+  @spec all_system_config_values_configured?(non_neg_integer() | nil, String.t() | nil, String.t() | nil) ::
+          boolean()
+  defp all_system_config_values_configured?(start_block, inbox, submitter) do
+    not is_nil(start_block) and Helper.address_correct?(inbox) and Helper.address_correct?(submitter)
+  end
+
+  # Logs an error when the batch inbox is unknown although the SystemConfig getters were readable
+  # (i.e. the `batchInbox()` getter itself is absent).
+  @spec log_missing_batch_inbox(String.t() | nil, boolean()) :: :ok
+  defp log_missing_batch_inbox(nil, true) do
+    Logger.error(
+      "The batchInbox() getter of SystemConfig is not available (it was removed in SystemConfig v4.0.0 by OP Stack Upgrade 20). Please, define the batch inbox address via INDEXER_OPTIMISM_L1_BATCH_INBOX env variable or batch_inbox_addr in the Superchain config."
+    )
+  end
+
+  defp log_missing_batch_inbox(_batch_inbox, _getters_readable?), do: :ok
+
+  # Returns the configured address when it is correct (it takes precedence). Otherwise, returns
+  # the address read from a SystemConfig getter, or `nil` when the getter result is absent
+  # (e.g. the call reverted).
+  @spec system_config_address(String.t() | nil, String.t() | nil) :: String.t() | nil
+  defp system_config_address(configured_address, getter_result) do
+    cond do
+      Helper.address_correct?(configured_address) ->
+        configured_address
+
+      is_binary(getter_result) and String.starts_with?(getter_result, "0x000000000000000000000000") ->
+        "0x" <> String.slice(getter_result, 26..-1//1)
+
+      true ->
+        nil
     end
   end
 

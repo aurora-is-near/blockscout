@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.SanitizeVerifiedAddresses do
   @moduledoc """
   Sets `verified` field to `true` for all addresses that have a corresponding
@@ -39,7 +40,9 @@ defmodule Explorer.Migrator.SanitizeVerifiedAddresses do
         update: [set: [verified: true]]
       )
 
-    Repo.update_all(query, [], timeout: :infinity)
+    {count, _} = Repo.update_all(query, [], timeout: :infinity)
+
+    count
   end
 
   def start_link(_) do

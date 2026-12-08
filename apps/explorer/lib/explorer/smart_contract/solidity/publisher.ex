@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.SmartContract.Solidity.Publisher do
   @moduledoc """
   Module responsible to control the contract verification.
@@ -5,7 +6,12 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
 
   require Logger
 
-  import Explorer.SmartContract.Helper, only: [cast_libraries: 1, prepare_license_type: 1]
+  import Explorer.SmartContract.Helper,
+    only: [
+      cast_libraries: 1,
+      parse_solidity_verification_language: 1,
+      prepare_license_type: 1
+    ]
 
   alias Explorer.Chain.SmartContract
   alias Explorer.SmartContract.{CompilerVersion, Helper}
@@ -99,7 +105,7 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
          "compilerSettings" => _,
          "runtimeMatch" => _
        } = result_params} ->
-        compilation_artifacts = Jason.decode!(compilation_artifacts_string)
+        compilation_artifacts = Utils.JSON.decode!(compilation_artifacts_string)
 
         transformed_result_params =
           result_params
@@ -175,7 +181,7 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
           "compilerSettings" => compiler_settings_string,
           "runtimeMatch" => %{"type" => match_type},
           "zkCompiler" => %{"version" => zk_compiler_version}
-        },
+        } = source,
         address_hash,
         initial_params,
         is_standard_json?,
@@ -189,7 +195,7 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
 
     %{^file_name => contract_source_code} = sources
 
-    compiler_settings = Jason.decode!(compiler_settings_string)
+    compiler_settings = Utils.JSON.decode!(compiler_settings_string)
 
     optimization = extract_optimization(compiler_settings)
 
@@ -197,6 +203,8 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
 
     constructor_arguments =
       if initial_params["constructor_arguments"] !== "0x", do: initial_params["constructor_arguments"], else: nil
+
+    verification_language = parse_solidity_verification_language(initial_params)
 
     prepared_params =
       %{}
@@ -207,7 +215,7 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
       |> Map.put("zk_compiler_version", zk_compiler_version)
       |> Map.put("constructor_arguments", constructor_arguments)
       |> Map.put("contract_source_code", contract_source_code)
-      |> Map.put("external_libraries", cast_libraries(compiler_settings["libraries"] || %{}))
+      |> Map.put("external_libraries", source["libraries"] || cast_libraries(compiler_settings["libraries"] || %{}))
       |> Map.put("name", contract_name)
       |> Map.put("file_path", if(save_file_path?, do: file_name))
       |> Map.put("secondary_sources", secondary_sources)
@@ -218,6 +226,7 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
       |> Map.put("verified_via_verifier_alliance", false)
       |> Map.put("license_type", initial_params["license_type"])
       |> Map.put("is_blueprint", false)
+      |> Map.put("language", verification_language)
 
     publish_smart_contract(address_hash, prepared_params, abi, save_file_path?)
   end
@@ -246,11 +255,13 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
 
     %{^file_name => contract_source_code} = sources
 
-    compiler_settings = Jason.decode!(compiler_settings_string)
+    compiler_settings = Utils.JSON.decode!(compiler_settings_string)
 
     optimization = extract_optimization(compiler_settings)
 
     optimization_runs = parse_optimization_runs(compiler_settings, optimization)
+
+    verification_language = parse_solidity_verification_language(initial_params)
 
     prepared_params =
       %{}
@@ -260,7 +271,7 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
       |> Map.put("compiler_version", compiler_version)
       |> Map.put("constructor_arguments", constructor_arguments)
       |> Map.put("contract_source_code", contract_source_code)
-      |> Map.put("external_libraries", cast_libraries(compiler_settings["libraries"] || %{}))
+      |> Map.put("external_libraries", source["libraries"] || cast_libraries(compiler_settings["libraries"] || %{}))
       |> Map.put("name", contract_name)
       |> Map.put("file_path", if(save_file_path?, do: file_name))
       |> Map.put("secondary_sources", secondary_sources)
@@ -271,8 +282,9 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
       |> Map.put("verified_via_verifier_alliance", source["verifier_alliance?"])
       |> Map.put("license_type", initial_params["license_type"])
       |> Map.put("is_blueprint", source["isBlueprint"])
+      |> Map.put("language", verification_language)
 
-    publish_smart_contract(address_hash, prepared_params, Jason.decode!(abi_string || "null"), save_file_path?)
+    publish_smart_contract(address_hash, prepared_params, Utils.JSON.decode!(abi_string || "null"), save_file_path?)
   end
 
   defp parse_optimization_runs(compiler_settings, optimization) do
@@ -396,7 +408,7 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
       compiler_settings: clean_compiler_settings,
       license_type: prepare_license_type(params["license_type"]) || :none,
       is_blueprint: params["is_blueprint"] || false,
-      language: (is_nil(abi) && :yul) || :solidity
+      language: parse_solidity_verification_language(params)
     }
 
     base_attributes
@@ -411,10 +423,21 @@ defmodule Explorer.SmartContract.Solidity.Publisher do
   """
   @spec clear_constructor_arguments(String.t() | nil) :: String.t() | nil
   def clear_constructor_arguments(constructor_arguments) do
-    if constructor_arguments != nil && constructor_arguments != "" do
-      constructor_arguments
-    else
-      nil
+    case constructor_arguments do
+      nil ->
+        nil
+
+      "" ->
+        nil
+
+      "0x" ->
+        nil
+
+      "0x" <> _ = prefixed_arguments ->
+        prefixed_arguments
+
+      constructor_arguments ->
+        "0x" <> constructor_arguments
     end
   end
 

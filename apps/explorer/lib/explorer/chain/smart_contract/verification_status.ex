@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.SmartContract.VerificationStatus do
   @moduledoc """
   Represents single verification try
@@ -13,20 +14,20 @@ defmodule Explorer.Chain.SmartContract.VerificationStatus do
   alias Que.Persistence, as: QuePersistence
 
   @typedoc """
-  * `address_hash` - address of the contract which was tried to verify
+  * `contract_address_hash` - address of the contract which was tried to verify
   * `status` - try status: :pending | :pass | :fail
   * `uid` - unique verification try identifier
   """
   @primary_key false
-  typed_schema "contract_verification_status" do
+  typed_schema "smart_contract_verification_statuses" do
     field(:uid, :string, primary_key: true, null: false)
     field(:status, :integer, null: false)
-    field(:address_hash, Hash.Address, null: false)
+    field(:contract_address_hash, Hash.Address, null: false)
 
     timestamps()
   end
 
-  @required_fields ~w(uid status address_hash)a
+  @required_fields ~w(uid status contract_address_hash)a
 
   def changeset(%__MODULE__{} = struct, params \\ %{}) do
     casted_params = encode_status(params)
@@ -74,7 +75,7 @@ defmodule Explorer.Chain.SmartContract.VerificationStatus do
     {:ok, hash} = if is_binary(address_hash), do: Chain.string_to_address_hash(address_hash), else: address_hash
 
     %__MODULE__{}
-    |> changeset(%{uid: uid, status: status, address_hash: hash})
+    |> changeset(%{uid: uid, status: status, contract_address_hash: hash})
     |> Repo.insert()
   end
 
@@ -84,6 +85,41 @@ defmodule Explorer.Chain.SmartContract.VerificationStatus do
     |> changeset(%{status: status})
     |> Repo.update()
   end
+
+  @doc """
+  Marks every pending (`status = 0`) verification attempt for the given address as passed (`status = 1`).
+
+  This reconciles status rows that were left pending because the verification worker
+  never reached `update_status/2` — e.g. it raised after inserting the pending row, or
+  the contract was ultimately verified via a path that does not write this table (API
+  v2, UI, Sourcify, eth_bytecode_db, Verifier Alliance). It is meant to be called
+  whenever a smart contract becomes verified through any path.
+
+  ## Parameters
+  - `address_hash`: The address of the verified contract, as an `Explorer.Chain.Hash.Address`
+    struct or a `0x`-prefixed string. `nil` or an unparsable value is treated as a no-op.
+
+  ## Returns
+  - `{number_of_updated_rows, nil}`: the number of pending rows that were marked as passed.
+  """
+  @spec set_pending_statuses_to_passed(Hash.Address.t() | binary() | nil) :: {non_neg_integer(), nil}
+  def set_pending_statuses_to_passed(address_hash) do
+    case normalize_address_hash(address_hash) do
+      {:ok, hash} ->
+        now = DateTime.utc_now()
+
+        __MODULE__
+        |> where([vs], vs.contract_address_hash == ^hash and vs.status == 0)
+        |> Repo.update_all(set: [status: 1, updated_at: now])
+
+      :error ->
+        {0, nil}
+    end
+  end
+
+  defp normalize_address_hash(%Hash{} = hash), do: {:ok, hash}
+  defp normalize_address_hash(address_hash) when is_binary(address_hash), do: Chain.string_to_address_hash(address_hash)
+  defp normalize_address_hash(_), do: :error
 
   def fetch_status(uid) do
     case validate_uid(uid) do

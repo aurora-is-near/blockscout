@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Mix.Tasks.FetchCeloCoreContracts do
   @moduledoc """
   Fetch the addresses of celo core contracts: `mix help celo-contracts`
@@ -151,7 +152,7 @@ defmodule Mix.Tasks.FetchCeloCoreContracts do
           atom_to_contract_name[:fee_handler] => fee_handler_events
         }
       }
-      |> Jason.encode!()
+      |> Utils.JSON.encode!()
 
     IO.puts("CELO_CORE_CONTRACTS=#{core_contracts_json}")
   end

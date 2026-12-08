@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.SmartContractController do
   use BlockScoutWeb, :controller
   use OpenApiSpex.ControllerSpecs
@@ -8,8 +9,8 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
   import BlockScoutWeb.Chain,
     only: [
       fetch_scam_token_toggle: 2,
-      next_page_params: 5,
-      split_list_by_page: 1
+      maybe_override_page_size: 2,
+      paginate_list: 4
     ]
 
   import BlockScoutWeb.PagingHelper,
@@ -42,7 +43,7 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
 
   plug(OpenApiSpex.Plug.CastAndValidate, json_render_error_v2: true)
 
-  tags(["smart_contracts"])
+  tags(["smart-contracts"])
 
   operation :smart_contract,
     summary: "Retrieve detailed information about a verified smart contract",
@@ -63,7 +64,7 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
          {:ok, false} <- AccessHelper.restricted_access?(address_hash_string, params),
          _ <- PublishHelper.sourcify_check(address_hash_string),
          {:not_found, {:ok, %Address{} = address}} <-
-           {:not_found, Chain.find_contract_address(address_hash, smart_contract_address_options())} do
+           {:not_found, Address.find_contract_address(address_hash, smart_contract_address_options())} do
       implementations = SmartContractHelper.pre_fetch_implementations(address)
 
       conn
@@ -94,17 +95,15 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
           "smart_contract_id",
           "coin_balance",
           "address_hash",
-          "transactions_count",
-          "items_count"
+          "transactions_count"
         ]),
     responses: [
       ok:
         {"List of verified smart contracts matching the filter criteria, with pagination.", "application/json",
          paginated_response(
-           items: Schemas.SmartContract,
+           items: Schemas.SmartContract.ListItem,
            next_page_params_example: %{
-             "smart_contract_id" => 1_947_801,
-             "items_count" => 50
+             "smart_contract_id" => 1_947_801
            }
          )},
       unprocessable_entity: JsonErrorResponse.response()
@@ -120,11 +119,11 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
       |> Keyword.merge(current_filter(params))
       |> Keyword.merge(search_query(params))
       |> Keyword.merge(smart_contract_addresses_paging_options(params))
+      |> maybe_override_page_size(params)
       |> Keyword.merge(smart_contract_addresses_sorting(params))
       |> fetch_scam_token_toggle(conn)
 
     addresses_plus_one = SmartContract.verified_contract_addresses(full_options)
-    {addresses, next_page} = split_list_by_page(addresses_plus_one)
 
     # If no sorting options are provided, we sort by `id` descending only. If
     # there are some sorting options supplied, we sort by `:hash` ascending as a
@@ -138,14 +137,8 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
         &%{smart_contract_id: &1.smart_contract.id}
       end
 
-    next_page_params =
-      next_page
-      |> next_page_params(
-        addresses,
-        params,
-        false,
-        pager
-      )
+    {addresses, next_page_params} =
+      paginate_list(addresses_plus_one, params, full_options[:paging_options], paging_function: pager)
 
     conn
     |> put_status(200)
@@ -195,7 +188,7 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
                items: Schemas.SmartContract.AuditReport,
                nullable: false
              },
-             next_page_params: %Schema{type: :object, nullable: true}
+             next_page_params: %Schema{type: :object, nullable: true, additionalProperties: true}
            },
            required: [:items, :next_page_params],
            additionalProperties: false
@@ -273,10 +266,10 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
   defp contract_creation_transaction_associations do
     case chain_type() do
       :filecoin ->
-        Address.contract_creation_transaction_with_from_address_associations()
+        [Address.contract_creation_transaction_with_from_address_association()]
 
       _ ->
-        Address.contract_creation_transaction_associations()
+        [Address.contract_creation_transaction_association()]
     end
   end
 
@@ -286,7 +279,8 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
       necessity_by_association: %{
         [smart_contract: :smart_contract_additional_sources] => :optional,
         contract_creation_transaction_associations() => :optional
-      }
+      },
+      preload_contract_creation_internal_transaction: true
     ]
     |> Keyword.merge(@api_true)
   end
@@ -297,7 +291,8 @@ defmodule BlockScoutWeb.API.V2.SmartContractController do
       necessity_by_association: %{
         [:token, :names, :proxy_implementations] => :optional,
         contract_creation_transaction_associations() => :optional
-      }
+      },
+      preload_contract_creation_internal_transaction: true
     ]
     |> Keyword.merge(@api_true)
   end

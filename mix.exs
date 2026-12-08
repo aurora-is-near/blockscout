@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScout.Mixfile do
   use Mix.Project
 
@@ -7,7 +8,7 @@ defmodule BlockScout.Mixfile do
     [
       # app: :block_scout,
       # aliases: aliases(config_env()),
-      version: "9.3.2",
+      version: "12.1.0",
       apps_path: "apps",
       deps: deps(),
       dialyzer: dialyzer(),
@@ -38,7 +39,12 @@ defmodule BlockScout.Mixfile do
 
   defp copy_prod_runtime_config(%Mix.Release{path: path} = release) do
     File.mkdir_p!(Path.join([path, "config", "runtime"]))
-    File.cp!(Path.join(["config", "runtime", "prod.exs"]), Path.join([path, "config", "runtime", "prod.exs"]))
+
+    File.cp!(
+      Path.join(["config", "runtime", "prod.exs"]),
+      Path.join([path, "config", "runtime", "prod.exs"])
+    )
+
     File.mkdir_p!(Path.join([path, "apps", "explorer", "config", "prod"]))
 
     File.cp_r!(
@@ -47,7 +53,11 @@ defmodule BlockScout.Mixfile do
     )
 
     File.mkdir_p!(Path.join([path, "apps", "indexer", "config", "prod"]))
-    File.cp_r!(Path.join(["apps", "indexer", "config", "prod"]), Path.join([path, "apps", "indexer", "config", "prod"]))
+
+    File.cp_r!(
+      Path.join(["apps", "indexer", "config", "prod"]),
+      Path.join([path, "apps", "indexer", "config", "prod"])
+    )
 
     release
   end
@@ -94,12 +104,16 @@ defmodule BlockScout.Mixfile do
   # and cannot be accessed from applications inside the apps folder
   defp deps do
     [
-      {:prometheus_ex, "~> 5.0.0", override: true},
+      {:ex_abi, "~> 0.8.5"},
+      {:prometheus_ex, "~> 5.1.0", override: true},
       {:absinthe_plug, git: "https://github.com/blockscout/absinthe_plug.git", tag: "1.5.8", override: true},
-      {:tesla, "~> 1.15.3"},
-      {:mint, "~> 1.7.1"},
+      {:tesla, "~> 1.22.0"},
+      {:mint, "~> 1.11.0"},
+      # `mock` pins `meck ~> 0.9.2`, which fails to compile on OTP 29 (bare `catch`
+      # deprecation + `warnings_as_errors`). meck 1.x keeps the same API.
+      {:meck, "~> 1.2", override: true, only: [:test], runtime: false},
       # Documentation
-      {:ex_doc, "~> 0.39.1", only: :dev, runtime: false},
+      {:ex_doc, "~> 0.40.1", only: :dev, runtime: false},
       {:number, "~> 1.0.3"}
     ]
   end

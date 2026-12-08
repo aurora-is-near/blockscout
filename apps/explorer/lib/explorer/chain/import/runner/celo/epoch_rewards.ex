@@ -1,9 +1,8 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Import.Runner.Celo.EpochRewards do
   @moduledoc """
   Bulk imports `t:Explorer.Chain.Celo.EpochReward.t/0`.
   """
-
-  require Ecto.Query
 
   alias Ecto.{Changeset, Multi, Repo}
   alias Explorer.Chain.Celo.EpochReward

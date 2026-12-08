@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.Workers.Batches.Discovery do
   @moduledoc """
   Implements core batch discovery functionality for the Arbitrum rollup indexer.
@@ -33,8 +34,6 @@ defmodule Indexer.Fetcher.Arbitrum.Workers.Batches.Discovery do
   alias Indexer.Fetcher.Arbitrum.Workers.Batches.Events, as: EventsUtils
   alias Indexer.Fetcher.Arbitrum.Workers.Batches.RollupEntities, as: RollupEntities
   alias Indexer.Prometheus.Instrumenter
-
-  require Logger
 
   @doc """
     Performs discovery of new or historical batches within a specified block range.

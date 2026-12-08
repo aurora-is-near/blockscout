@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.PendingTransactionTest do
   # `async: false` due to use of named GenServer
   use EthereumJSONRPC.Case, async: false
@@ -6,7 +7,7 @@ defmodule Indexer.Fetcher.PendingTransactionTest do
   import Mox
 
   alias Explorer.Chain.Transaction
-  alias Indexer.Fetcher.PendingTransaction
+  alias Indexer.Fetcher.{PendingTransaction, ReplacedTransaction}
 
   # MUST use global mode because we aren't guaranteed to get PendingTransactionFetcher's pid back fast enough to `allow`
   # it to use expectations and stubs from test's pid.
@@ -58,11 +59,23 @@ defmodule Indexer.Fetcher.PendingTransactionTest do
 
       assert Repo.aggregate(Transaction, :count, :hash) == 0
 
+      # imported pending transactions are handed to the replaced transaction fetcher
+      ReplacedTransaction.Supervisor.Case.start_supervised!()
       PendingTransaction.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
 
-      wait_for_results(fn ->
-        Repo.one!(from(transaction in Transaction, where: is_nil(transaction.block_hash), limit: 1))
-      end)
+      pending_hash = "0x3a3eb134e6792ce9403ea4188e5e79693de9e4c94e499db132be086400da79e6"
+
+      wait_for_results(
+        fn ->
+          Repo.one!(
+            from(transaction in Transaction,
+              where: is_nil(transaction.block_hash) and transaction.hash == ^pending_hash,
+              limit: 1
+            )
+          )
+        end,
+        60
+      )
 
       assert Repo.aggregate(Transaction, :count, :hash) >= 1
     end

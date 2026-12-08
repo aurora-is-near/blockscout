@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.DataBackfill do
   @moduledoc """
     Manages the backfilling process for Arbitrum-specific block data in a controlled manner
@@ -34,8 +35,6 @@ defmodule Indexer.Fetcher.Arbitrum.DataBackfill do
   use Spandex.Decorators
 
   import Indexer.Fetcher.Arbitrum.Utils.Logging, only: [log_warning: 1, log_debug: 1, log_info: 1]
-
-  require Logger
 
   alias EthereumJSONRPC.Utility.RangesHelper
   alias Indexer.BufferedTask

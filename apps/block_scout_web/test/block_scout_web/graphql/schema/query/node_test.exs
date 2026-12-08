@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.GraphQL.Schema.Query.NodeTest do
   use BlockScoutWeb.ConnCase
 
@@ -63,9 +64,9 @@ defmodule BlockScoutWeb.GraphQL.Schema.Query.NodeTest do
       internal_transaction =
         insert(:internal_transaction,
           transaction: transaction,
+          transaction_index: transaction.index,
           index: 0,
-          block_hash: transaction.block_hash,
-          block_index: 0
+          block_number: transaction.block_number
         )
 
       query = """
@@ -82,7 +83,7 @@ defmodule BlockScoutWeb.GraphQL.Schema.Query.NodeTest do
 
       id =
         %{transaction_hash: to_string(transaction.hash), index: internal_transaction.index}
-        |> Jason.encode!()
+        |> Utils.JSON.encode!()
         |> (fn unique_id -> "InternalTransaction:#{unique_id}" end).()
         |> Base.encode64()
 
@@ -107,9 +108,9 @@ defmodule BlockScoutWeb.GraphQL.Schema.Query.NodeTest do
       internal_transaction =
         build(:internal_transaction,
           transaction: transaction,
+          transaction_index: transaction.index,
           index: 0,
-          block_hash: transaction.block_hash,
-          block_index: 0
+          block_number: transaction.block_number
         )
 
       query = """
@@ -126,7 +127,7 @@ defmodule BlockScoutWeb.GraphQL.Schema.Query.NodeTest do
 
       id =
         %{transaction_hash: to_string(transaction.hash), index: internal_transaction.index}
-        |> Jason.encode!()
+        |> Utils.JSON.encode!()
         |> (fn unique_id -> "InternalTransaction:#{unique_id}" end).()
         |> Base.encode64()
 
@@ -157,7 +158,7 @@ defmodule BlockScoutWeb.GraphQL.Schema.Query.NodeTest do
 
       id =
         %{transaction_hash: to_string(token_transfer.transaction_hash), log_index: token_transfer.log_index}
-        |> Jason.encode!()
+        |> Utils.JSON.encode!()
         |> (fn unique_id -> "TokenTransfer:#{unique_id}" end).()
         |> Base.encode64()
 
@@ -193,7 +194,7 @@ defmodule BlockScoutWeb.GraphQL.Schema.Query.NodeTest do
 
       id =
         %{transaction_hash: to_string(transaction.hash), log_index: 0}
-        |> Jason.encode!()
+        |> Utils.JSON.encode!()
         |> (fn unique_id -> "TokenTransfer:#{unique_id}" end).()
         |> Base.encode64()
 

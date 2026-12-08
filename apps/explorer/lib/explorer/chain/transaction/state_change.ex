@@ -1,13 +1,41 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Transaction.StateChange do
   @moduledoc """
     Helper functions and struct for storing state changes
   """
 
+  use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
+
+  use Utils.RuntimeEnvHelper,
+    miner_gets_burnt_fees?: [:explorer, [Explorer.Chain.Transaction, :block_miner_gets_burnt_fees?]]
+
   alias Explorer.Chain
-  alias Explorer.Chain.{Address, Block, Hash, InternalTransaction, TokenTransfer, Transaction, Wei}
+
+  alias Explorer.Chain.{
+    Address,
+    Block,
+    DenormalizationHelper,
+    Hash,
+    InternalTransaction,
+    Token,
+    TokenTransfer,
+    Transaction,
+    Wei
+  }
+
+  alias Explorer.Chain.Token.UIMultiplierChange
   alias Explorer.Chain.Transaction.StateChange
 
-  defstruct [:coin_or_token_transfers, :address, :token_id, :balance_before, :balance_after, :balance_diff, :miner?]
+  defstruct [
+    :coin_or_token_transfers,
+    :address,
+    :token_id,
+    :balance_before,
+    :balance_after,
+    :balance_diff,
+    :miner?,
+    :ui_multiplier
+  ]
 
   @type t :: %__MODULE__{
           coin_or_token_transfers: :coin | [TokenTransfer.t()],
@@ -16,12 +44,11 @@ defmodule Explorer.Chain.Transaction.StateChange do
           balance_before: Wei.t() | Decimal.t(),
           balance_after: Wei.t() | Decimal.t(),
           balance_diff: Wei.t() | Decimal.t(),
-          miner?: boolean()
+          miner?: boolean(),
+          ui_multiplier: Decimal.t() | nil
         }
 
   @type coin_balances_map :: %{Hash.Address.t() => {Address.t(), Wei.t()}}
-
-  @zero_wei %Wei{value: Decimal.new(0)}
 
   @spec coin_balances_before(Transaction.t(), [Transaction.t()], coin_balances_map()) :: coin_balances_map()
   def coin_balances_before(transaction, block_transactions, coin_balances_before_block) do
@@ -46,7 +73,8 @@ defmodule Explorer.Chain.Transaction.StateChange do
     coin_balances =
       coin_balances
       |> update_balance(transaction.from_address_hash, &Wei.sub(&1, from_loss(transaction)))
-      |> update_balance(transaction.to_address_hash, &Wei.sum(&1, to_profit(transaction)))
+      |> update_balance(fee_payer_address_hash(transaction), &Wei.sub(&1, fee_payer_loss(transaction)))
+      |> credit_recipients(transaction)
       |> update_balance(block.miner_hash, &Wei.sum(&1, miner_profit(transaction, block)))
 
     if error?(transaction) do
@@ -57,8 +85,36 @@ defmodule Explorer.Chain.Transaction.StateChange do
     end
   end
 
-  defp update_coin_balances_from_internal_transaction(%InternalTransaction{call_type: :delegatecall}, coin_balances),
-    do: coin_balances
+  # Credits the addresses which receive the value of the transaction.
+  #
+  # An Eden sponsored transaction carries an ordered list of the batched calls, each one with its
+  # own recipient and value, so every one of them is credited separately. The `to_address_hash` and
+  # the `value` of such a transaction are just the compatibility fields derived from the first call
+  # and from the sum of all the calls, hence they are not used here.
+  if @chain_type == :eden do
+    defp credit_recipients(coin_balances, %Transaction{calls: [_ | _]} = transaction) do
+      if error?(transaction) do
+        coin_balances
+      else
+        transaction
+        |> Transaction.calls_value_by_recipient()
+        |> Enum.reduce(coin_balances, fn {address_hash, value}, acc ->
+          update_balance(acc, address_hash, &Wei.sum(&1, value))
+        end)
+      end
+    end
+  end
+
+  defp credit_recipients(coin_balances, transaction) do
+    update_balance(coin_balances, transaction.to_address_hash, &Wei.sum(&1, to_profit(transaction)))
+  end
+
+  defp update_coin_balances_from_internal_transaction(
+         %InternalTransaction{call_type: call_type, call_type_enum: call_type_enum},
+         coin_balances
+       )
+       when :delegatecall in [call_type, call_type_enum],
+       do: coin_balances
 
   defp update_coin_balances_from_internal_transaction(%InternalTransaction{index: 0}, coin_balances), do: coin_balances
 
@@ -96,36 +152,48 @@ defmodule Explorer.Chain.Transaction.StateChange do
   end
 
   defp token_transfers_balances_reducer(transfer, state_balances_map, include_transfers) do
-    from = transfer.from_address
-    to = transfer.to_address
-    token = transfer.token_contract_address_hash
+    token_type =
+      if DenormalizationHelper.tt_denormalization_finished?() do
+        transfer.token_type
+      else
+        transfer.token && transfer.token.type
+      end
 
-    state_balances_map
-    |> case do
-      # from address is needed to be updated in our map
-      %{^from => %{^token => values}} = balances_map ->
-        put_in(
-          balances_map,
-          Enum.map([from, token], &Access.key(&1, %{})),
-          do_update_balance(values, :from, transfer, include_transfers)
-        )
+    # Skip ERC-7984 (confidential) transfers - we can't track encrypted balances
+    if token_type == "ERC-7984" do
+      state_balances_map
+    else
+      from = transfer.from_address
+      to = transfer.to_address
+      token = transfer.token_contract_address_hash
 
-      # we are not interested in this address
-      balances_map ->
-        balances_map
-    end
-    |> case do
-      # to address is needed to be updated in our map
-      %{^to => %{^token => values}} = balances_map ->
-        put_in(
-          balances_map,
-          Enum.map([to, token], &Access.key(&1, %{})),
-          do_update_balance(values, :to, transfer, include_transfers)
-        )
+      state_balances_map
+      |> case do
+        # from address is needed to be updated in our map
+        %{^from => %{^token => values}} = balances_map ->
+          put_in(
+            balances_map,
+            Enum.map([from, token], &Access.key(&1, %{})),
+            do_update_balance(values, :from, transfer, include_transfers)
+          )
 
-      # we are not interested in this address
-      balances_map ->
-        balances_map
+        # we are not interested in this address
+        balances_map ->
+          balances_map
+      end
+      |> case do
+        # to address is needed to be updated in our map
+        %{^to => %{^token => values}} = balances_map ->
+          put_in(
+            balances_map,
+            Enum.map([to, token], &Access.key(&1, %{})),
+            do_update_balance(values, :to, transfer, include_transfers)
+          )
+
+        # we are not interested in this address
+        balances_map ->
+          balances_map
+      end
     end
   end
 
@@ -138,7 +206,14 @@ defmodule Explorer.Chain.Transaction.StateChange do
   end
 
   defp do_update_balance(old_val, type, transfer, _) do
-    token_ids = if transfer.token.type == "ERC-1155", do: transfer.token_ids, else: [nil]
+    token_type =
+      if DenormalizationHelper.tt_denormalization_finished?() do
+        transfer.token_type
+      else
+        transfer.token.type
+      end
+
+    token_ids = if token_type == "ERC-1155", do: transfer.token_ids, else: [nil]
     transfer_amounts = transfer.amounts || [transfer.amount || 1]
 
     sub_or_add =
@@ -163,17 +238,53 @@ defmodule Explorer.Chain.Transaction.StateChange do
   """
   @spec from_loss(Transaction.t() | InternalTransaction.t()) :: Wei.t()
   def from_loss(%Transaction{} = transaction) do
-    {_, fee} = Transaction.fee(transaction, :wei)
+    fee = sender_fee(transaction)
 
     if error?(transaction) do
-      %Wei{value: fee}
+      fee
     else
-      Wei.sum(transaction.value, %Wei{value: fee})
+      Wei.sum(transaction.value, fee)
     end
   end
 
   def from_loss(%InternalTransaction{} = transaction) do
-    transaction.value
+    transaction.value || Wei.zero()
+  end
+
+  @doc """
+  Returns the balance change of the fee payer (sponsor) of a transaction.
+
+  Equals to the transaction fee for the transactions which fee is paid by an address other than
+  the transaction sender (the Eden sponsored transactions), zero otherwise.
+  """
+  @spec fee_payer_loss(Transaction.t()) :: Wei.t()
+  if @chain_type == :eden do
+    def fee_payer_loss(%Transaction{fee_payer_address_hash: nil}), do: Wei.zero()
+
+    def fee_payer_loss(%Transaction{} = transaction), do: transaction_fee(transaction)
+  else
+    def fee_payer_loss(%Transaction{}), do: Wei.zero()
+  end
+
+  if @chain_type == :eden do
+    defp sender_fee(%Transaction{fee_payer_address_hash: nil} = transaction), do: transaction_fee(transaction)
+
+    defp sender_fee(%Transaction{}), do: Wei.zero()
+  else
+    defp sender_fee(%Transaction{} = transaction), do: transaction_fee(transaction)
+  end
+
+  if @chain_type == :eden do
+    defp fee_payer_address_hash(%Transaction{fee_payer_address_hash: fee_payer_address_hash}),
+      do: fee_payer_address_hash
+  else
+    defp fee_payer_address_hash(%Transaction{}), do: nil
+  end
+
+  defp transaction_fee(transaction) do
+    {_, fee} = Transaction.fee(transaction, :wei)
+
+    %Wei{value: fee}
   end
 
   @doc """
@@ -183,18 +294,30 @@ defmodule Explorer.Chain.Transaction.StateChange do
   @spec to_profit(Transaction.t() | InternalTransaction.t()) :: Wei.t()
   def to_profit(%Transaction{} = transaction) do
     if error?(transaction) do
-      %Wei{value: 0}
+      Wei.zero()
     else
       transaction.value
     end
   end
 
   def to_profit(%InternalTransaction{} = transaction) do
-    transaction.value
+    transaction.value || Wei.zero()
   end
 
+  # Calculates block miner profit for the given transaction.
+  #
+  # Typically that is priority fee, but if `BLOCK_MINER_GETS_BURNT_FEES` is enabled,
+  # the profit is the sum of the priority fee and the fee which would be burnt.
+  #
+  # ## Parameters
+  # - `transaction`: The transaction entity containing info needed to calculate the profit.
+  # - `block`: The block entity containing info needed to calculate the profit.
+  #
+  # ## Returns
+  # - The miner profit amount in Wei.
+  @spec miner_profit(Transaction.t(), Block.t()) :: Wei.t()
   defp miner_profit(transaction, block) do
-    base_fee_per_gas = block.base_fee_per_gas || %Wei{value: Decimal.new(0)}
+    base_fee_per_gas = block.base_fee_per_gas || Wei.zero()
     max_priority_fee_per_gas = transaction.max_priority_fee_per_gas || transaction.gas_price
     max_fee_per_gas = transaction.max_fee_per_gas || transaction.gas_price
 
@@ -203,7 +326,16 @@ defmodule Explorer.Chain.Transaction.StateChange do
         Wei.to(x, :wei)
       end)
 
-    Wei.mult(priority_fee_per_gas, transaction.gas_used)
+    burnt_fees_for_miner =
+      case miner_gets_burnt_fees?() && Transaction.burnt_fees(transaction.gas_used, max_fee_per_gas, base_fee_per_gas) do
+        false -> Wei.zero()
+        nil -> Wei.zero()
+        value -> value
+      end
+
+    priority_fee_per_gas
+    |> Wei.mult(transaction.gas_used)
+    |> Wei.sum(burnt_fees_for_miner)
   end
 
   defp error?(transaction) do
@@ -277,7 +409,7 @@ defmodule Explorer.Chain.Transaction.StateChange do
 
   defp update_balance(coin_balances, address_hash, update_function) do
     if Map.has_key?(coin_balances, address_hash) do
-      Map.update(coin_balances, address_hash, @zero_wei, fn {address, balance} ->
+      Map.update(coin_balances, address_hash, Wei.zero(), fn {address, balance} ->
         {address, update_function.(balance)}
       end)
     else
@@ -301,7 +433,10 @@ defmodule Explorer.Chain.Transaction.StateChange do
       balance_diff = Decimal.sub(balance, balance_before)
       transfer = elem(List.first(transfers), 1)
 
-      if transfer.token.type not in ["ERC-20", "ZRC-2"] or has_diff?(balance_diff) do
+      token_type =
+        if DenormalizationHelper.tt_denormalization_finished?(), do: transfer.token_type, else: transfer.token.type
+
+      if token_type not in ["ERC-20", "ERC-8056", "ZRC-2"] or has_diff?(balance_diff) do
         %StateChange{
           coin_or_token_transfers: transfers,
           address: address,
@@ -316,4 +451,68 @@ defmodule Explorer.Chain.Transaction.StateChange do
     |> Enum.reject(&is_nil/1)
     |> Enum.sort_by(fn state_change -> to_string(state_change.address && state_change.address.hash) end)
   end
+
+  @doc """
+  Fills the `ui_multiplier` of the given token state changes with the
+  [ERC-8056](https://eips.ethereum.org/EIPS/eip-8056) multiplier that was in
+  force at the end of the transaction.
+
+  A balance is a state of the transaction as a whole, so unlike the amount of a
+  single transfer it is resolved against the last log of the transaction: a
+  change the transaction announced itself applies to the balances it leaves
+  behind.
+
+  Costs one query for the whole transaction, and none at all — the usual case —
+  when none of the tokens involved implements ERC-8056. Requires `:token` to be
+  preloaded on the transfers of the state changes and on `transaction`, whose
+  block timestamp decides whether a scheduled change had already matured.
+  """
+  @spec put_ui_multipliers([t()], Transaction.t(), keyword()) :: [t()]
+  def put_ui_multipliers(state_changes, %Transaction{} = transaction, options \\ []) do
+    scaled_token_hashes =
+      state_changes
+      |> Enum.map(&scaled_token_hash/1)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    case UIMultiplierChange.for_tokens(scaled_token_hashes, options) do
+      changes_by_token when map_size(changes_by_token) == 0 ->
+        state_changes
+
+      changes_by_token ->
+        log_index = last_log_index(transaction)
+
+        Enum.map(state_changes, &put_ui_multiplier(&1, transaction, log_index, changes_by_token))
+    end
+  end
+
+  defp put_ui_multiplier(%StateChange{} = state_change, transaction, log_index, changes_by_token) do
+    with token_contract_address_hash when not is_nil(token_contract_address_hash) <- scaled_token_hash(state_change),
+         changes when not is_nil(changes) <- changes_by_token[token_contract_address_hash] do
+      %{state_change | ui_multiplier: UIMultiplierChange.at_end_of_transaction(changes, transaction, log_index)}
+    else
+      _ -> state_change
+    end
+  end
+
+  defp scaled_token_hash(%StateChange{coin_or_token_transfers: [{_direction, transfer} | _]}) do
+    case transfer.token do
+      %Token{ui_multiplier: %Decimal{}, contract_address_hash: contract_address_hash} -> contract_address_hash
+      _ -> nil
+    end
+  end
+
+  defp scaled_token_hash(_state_change), do: nil
+
+  # The transfers the balances were derived from are the part of the transaction
+  # known here; `UIMultiplierChange.at_end_of_transaction/3` reaches the rest of
+  # it through the hash the changes carry.
+  defp last_log_index(%Transaction{token_transfers: token_transfers}) when is_list(token_transfers) do
+    token_transfers
+    |> Enum.map(& &1.log_index)
+    |> Enum.reject(&is_nil/1)
+    |> Enum.max(fn -> 0 end)
+  end
+
+  defp last_log_index(_transaction), do: 0
 end

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Helper do
   @moduledoc """
   Auxiliary common functions for indexers.
@@ -30,6 +31,7 @@ defmodule Indexer.Helper do
   @infinite_retries_number 100_000_000
   @block_check_interval_range_size 100
   @block_by_number_chunk_size 50
+  @http_get_request_max_attempts 10
 
   @beacon_blob_fetcher_reference_slot_eth 8_500_000
   @beacon_blob_fetcher_reference_timestamp_eth 1_708_824_023
@@ -41,6 +43,10 @@ defmodule Indexer.Helper do
   @chain_id_eth 1
   @chain_id_sepolia 11_155_111
   @chain_id_holesky 17000
+  # HTTP statuses of Beacon Node responses which are not worth retrying: all client errors (4xx)
+  # indicate a persistent condition (unsupported endpoint, unknown slot, pruned blobs, etc.)
+  # except `408 Request Timeout` and `429 Too Many Requests` which are transient.
+  @beacon_non_retryable_statuses Enum.to_list(400..499) -- [408, 429]
 
   @doc """
   Checks whether the given Ethereum address looks correct.
@@ -115,9 +121,15 @@ defmodule Indexer.Helper do
   @doc """
   Calculates average block time in milliseconds (based on the latest 100 blocks) divided by 2.
   Sends corresponding requests to the RPC node.
-  Returns a tuple {:ok, block_check_interval, last_safe_block}
-  where `last_safe_block` is the number of the recent `safe` or `latest` block (depending on which one is available).
-  Returns {:error, description} in case of error.
+
+  ## Parameters
+  - `json_rpc_named_arguments`: Configuration parameters for the JSON RPC connection.
+
+  ## Returns
+  `{:ok, block_check_interval, last_safe_block}`: A tuple where
+    - `block_check_interval` is the calculated interval in milliseconds.
+    - `last_safe_block` is the safe or latest block number.
+  In case of error returns the `{:error, description}` tuple.
   """
   @spec get_block_check_interval(list()) :: {:ok, non_neg_integer(), non_neg_integer()} | {:error, any()}
   def get_block_check_interval(json_rpc_named_arguments) do
@@ -216,23 +228,39 @@ defmodule Indexer.Helper do
   end
 
   @doc """
-  Forms JSON RPC named arguments for the given RPC URL.
+  Forms JSON RPC named arguments for the given L1 (parent chain) RPC URL.
+
+  Rollup modules use this helper to build named arguments for their L1 node, so
+  the resulting `http_options` are tagged with `layer: :l1` so that requests to
+  the L1 node are tracked by the dedicated
+  `l1_json_rpc_requests_count`/`l1_json_rpc_requests_errors_count` metrics.
   """
-  @spec json_rpc_named_arguments(binary()) :: list()
-  def json_rpc_named_arguments(rpc_url) do
+  @spec l1_json_rpc_named_arguments(binary()) :: list()
+  def l1_json_rpc_named_arguments(rpc_url) when is_binary(rpc_url) do
+    normalized_rpc_url =
+      rpc_url
+      |> trim_url()
+      |> validate_rpc_url!()
+
     [
       transport: EthereumJSONRPC.HTTP,
       transport_options: [
         http: EthereumJSONRPC.HTTP.Tesla,
-        urls: [rpc_url],
+        urls: [normalized_rpc_url],
         http_options: [
           recv_timeout: :timer.minutes(10),
           timeout: :timer.minutes(10),
-          pool: :ethereum_jsonrpc
+          pool: :ethereum_jsonrpc,
+          layer: :l1
         ]
       ]
     ]
   end
+
+  def l1_json_rpc_named_arguments(_rpc_url), do: raise(ArgumentError, "RPC URL must be a non-empty string")
+
+  defp validate_rpc_url!(""), do: raise(ArgumentError, "RPC URL must be a non-empty string")
+  defp validate_rpc_url!(rpc_url), do: rpc_url
 
   @doc """
   Splits a given range into chunks of the specified size.
@@ -778,32 +806,39 @@ defmodule Indexer.Helper do
 
     ## Parameters
     - `url`: The URL which needs to be requested.
-    - `response_format`: Can be `:json` (by default) or `:raw`. In case of `:json`, the response is decoded with `Jason.decode`.
+    - `response_format`: Can be `:json` (by default) or `:raw`. In case of `:json`, the response is decoded with `Utils.JSON.decode`.
     - `attempts_done`: The number of attempts done. Incremented by the function itself.
+    - `avoid_retry_for_statuses`: The list of http error codes we don't need to re-send the request for.
+                                  E.g. for 404 error we don't try to re-send the request.
 
     ## Returns
     - `{:ok, response}` where `response` is a map decoded from a JSON object, or the raw bytes (depending on the `response_format` parameter).
-    - `{:error, reason}` in case of failure (after three unsuccessful attempts).
+    - `{:error, reason}` in case of failure (after all unsuccessful attempts).
   """
-  @spec http_get_request(String.t(), :json | :raw, non_neg_integer()) :: {:ok, map() | binary()} | {:error, any()}
-  def http_get_request(url, response_format \\ :json, attempts_done \\ 0) do
-    recv_timeout = 5_000
+  @spec http_get_request(String.t(), :json | :raw, non_neg_integer(), [non_neg_integer()]) ::
+          {:ok, map() | binary()} | {:error, any()}
+  def http_get_request(url, response_format \\ :json, attempts_done \\ 0, avoid_retry_for_statuses \\ [404]) do
+    recv_timeout = 60_000
     connect_timeout = 8_000
     client = Tesla.client([{Tesla.Middleware.Timeout, timeout: recv_timeout}], Tesla.Adapter.Mint)
 
     case Tesla.get(client, url, opts: [adapter: [timeout: recv_timeout, transport_opts: [timeout: connect_timeout]]]) do
       {:ok, %{body: body, status: 200}} ->
         if response_format == :json do
-          Jason.decode(body)
+          Utils.JSON.decode(body)
         else
           {:ok, body}
         end
 
-      {:ok, %{body: body, status: _}} ->
-        http_get_request_error(url, response_format, body, attempts_done)
+      {:ok, %{body: body, status: status}} ->
+        if status in avoid_retry_for_statuses do
+          http_get_request_error(url, response_format, body, @http_get_request_max_attempts, avoid_retry_for_statuses)
+        else
+          http_get_request_error(url, response_format, body, attempts_done, avoid_retry_for_statuses)
+        end
 
       {:error, error} ->
-        http_get_request_error(url, response_format, error, attempts_done)
+        http_get_request_error(url, response_format, error, attempts_done, avoid_retry_for_statuses)
     end
   end
 
@@ -811,35 +846,33 @@ defmodule Indexer.Helper do
   #
   # ## Parameters
   # - `url`: The URL which needs to be requested.
-  # - `response_format`: Can be `:json` (by default) or `:raw`. In case of `:json`, the response is decoded with `Jason.decode`.
+  # - `response_format`: Can be `:json` (by default) or `:raw`. In case of `:json`, the response is decoded with `Utils.JSON.decode`.
   # - `error`: The error description for logging purposes.
   # - `attempts_done`: The number of attempts done. Incremented by the function itself.
+  # - `avoid_retry_for_statuses`: The list of http error codes we don't need to re-send the request for.
+  #                               E.g. for 404 error we don't try to re-send the request.
   #
   # ## Returns
   # - `{:ok, response}` tuple if the re-call was successful.
   # - `{:error, reason}` if all attempts were failed.
-  @spec http_get_request_error(String.t(), :json | :raw, any(), non_neg_integer()) :: {:ok, map()} | {:error, any()}
-  defp http_get_request_error(url, response_format, error, attempts_done) do
-    old_truncate = Application.get_env(:logger, :truncate)
-    Logger.configure(truncate: :infinity)
-
+  @spec http_get_request_error(String.t(), :json | :raw, any(), non_neg_integer(), [non_neg_integer()]) ::
+          {:ok, map()} | {:error, any()}
+  defp http_get_request_error(url, response_format, error, attempts_done, avoid_retry_for_statuses) do
     Logger.error(fn ->
       [
         "Error while sending request to #{url}: ",
-        inspect(error, limit: :infinity, printable_limit: :infinity)
+        inspect(error)
       ]
     end)
-
-    Logger.configure(truncate: old_truncate)
 
     # retry to send the request
     attempts_done = attempts_done + 1
 
-    if attempts_done < 10 do
+    if attempts_done < @http_get_request_max_attempts do
       # wait up to 20 minutes and then retry
       :timer.sleep(min(3000 * Integer.pow(2, attempts_done - 1), 1_200_000))
       Logger.info("Retry to send the request to #{url} ...")
-      http_get_request(url, response_format, attempts_done)
+      http_get_request(url, response_format, attempts_done, avoid_retry_for_statuses)
     else
       {:error, "Error while sending request to #{url}"}
     end
@@ -847,6 +880,14 @@ defmodule Indexer.Helper do
 
   @doc """
     Sends an HTTP request to Beacon Node to get EIP-4844 blob data by blob's versioned hash.
+
+    The `/eth/v1/beacon/blobs/{slot}?versioned_hashes={blob_hash}` endpoint is tried first.
+    If it fails (e.g. the beacon node doesn't support it), the deprecated `/eth/v1/beacon/blob_sidecars/{slot}`
+    endpoint is used as a fallback. The fallback cannot serve blobs of Gloas (post-Glamsterdam) blocks
+    since their KZG commitments are not part of the beacon block body anymore.
+
+    Responses with 4xx statuses (except 408 and 429) are not retried as they indicate a persistent condition
+    (unsupported endpoint, unknown slot, pruned blobs, etc.). 5xx responses and network errors are retried.
 
     ## Parameters
     - `blob_hash`: The blob versioned hash in form of `0x` string.
@@ -861,43 +902,84 @@ defmodule Indexer.Helper do
   """
   @spec get_eip4844_blob_from_beacon_node(String.t(), DateTime.t(), non_neg_integer() | nil) :: binary() | nil
   def get_eip4844_blob_from_beacon_node(blob_hash, l1_block_timestamp, l1_chain_id) do
-    beacon_config =
-      case l1_chain_id do
-        @chain_id_eth ->
-          %{
-            reference_slot: @beacon_blob_fetcher_reference_slot_eth,
-            reference_timestamp: @beacon_blob_fetcher_reference_timestamp_eth,
-            slot_duration: @beacon_blob_fetcher_slot_duration
-          }
-
-        @chain_id_sepolia ->
-          %{
-            reference_slot: @beacon_blob_fetcher_reference_slot_sepolia,
-            reference_timestamp: @beacon_blob_fetcher_reference_timestamp_sepolia,
-            slot_duration: @beacon_blob_fetcher_slot_duration
-          }
-
-        @chain_id_holesky ->
-          %{
-            reference_slot: @beacon_blob_fetcher_reference_slot_holesky,
-            reference_timestamp: @beacon_blob_fetcher_reference_timestamp_holesky,
-            slot_duration: @beacon_blob_fetcher_slot_duration
-          }
-
-        _ ->
-          :indexer
-          |> Application.get_env(BeaconBlobFetcher)
-          |> Keyword.take([:reference_slot, :reference_timestamp, :slot_duration])
-          |> Enum.into(%{})
-      end
-
-    sidecars_url =
+    slot =
       l1_block_timestamp
       |> DateTime.to_unix()
-      |> BeaconBlobFetcher.timestamp_to_slot(beacon_config)
-      |> BeaconClient.blob_sidecars_url()
+      |> BeaconBlobFetcher.timestamp_to_slot(beacon_config(l1_chain_id))
 
-    {:ok, fetched_blobs} = http_get_request(sidecars_url)
+    case get_eip4844_blob_via_blobs_endpoint(slot, blob_hash) do
+      {:ok, blob} ->
+        blob
+
+      :error ->
+        get_eip4844_blob_via_blob_sidecars_endpoint(slot, blob_hash)
+    end
+  rescue
+    reason ->
+      Logger.warning("Cannot get the blob #{blob_hash} from the Beacon Node. Reason: #{inspect(reason)}")
+      nil
+  end
+
+  # Defines the parameters for calculating beacon slot number from L1 block timestamp
+  # based on the L1 chain id (or the fallback env variables if the chain id is unknown).
+  @spec beacon_config(non_neg_integer() | nil) :: map()
+  defp beacon_config(l1_chain_id) do
+    case l1_chain_id do
+      @chain_id_eth ->
+        %{
+          reference_slot: @beacon_blob_fetcher_reference_slot_eth,
+          reference_timestamp: @beacon_blob_fetcher_reference_timestamp_eth,
+          slot_duration: @beacon_blob_fetcher_slot_duration
+        }
+
+      @chain_id_sepolia ->
+        %{
+          reference_slot: @beacon_blob_fetcher_reference_slot_sepolia,
+          reference_timestamp: @beacon_blob_fetcher_reference_timestamp_sepolia,
+          slot_duration: @beacon_blob_fetcher_slot_duration
+        }
+
+      @chain_id_holesky ->
+        %{
+          reference_slot: @beacon_blob_fetcher_reference_slot_holesky,
+          reference_timestamp: @beacon_blob_fetcher_reference_timestamp_holesky,
+          slot_duration: @beacon_blob_fetcher_slot_duration
+        }
+
+      _ ->
+        :indexer
+        |> Application.get_env(BeaconBlobFetcher)
+        |> Keyword.take([:reference_slot, :reference_timestamp, :slot_duration])
+        |> Enum.into(%{})
+    end
+  end
+
+  # Requests the blob with the given versioned hash from the `/eth/v1/beacon/blobs/{slot}` endpoint.
+  # The response doesn't contain KZG commitments, so the `versioned_hashes` filter is used to get exactly one blob.
+  @spec get_eip4844_blob_via_blobs_endpoint(non_neg_integer(), String.t()) :: {:ok, binary()} | :error
+  defp get_eip4844_blob_via_blobs_endpoint(slot, blob_hash) do
+    url = BeaconClient.blobs_url(slot, [blob_hash])
+
+    with {:ok, %{"data" => [item]}} <- http_get_request(url, :json, 0, @beacon_non_retryable_statuses),
+         {:ok, blob} <- BeaconClient.blob_from_blobs_item(item) do
+      {:ok, hash_to_binary(blob)}
+    else
+      other ->
+        Logger.warning(
+          "Cannot get the blob #{blob_hash} from the blobs endpoint of the Beacon Node. Response: #{inspect(other)}. Trying blob_sidecars endpoint..."
+        )
+
+        :error
+    end
+  end
+
+  # Requests all blob sidecars of the given slot from the deprecated `/eth/v1/beacon/blob_sidecars/{slot}` endpoint
+  # and finds the one whose KZG commitment corresponds to the given versioned hash.
+  @spec get_eip4844_blob_via_blob_sidecars_endpoint(non_neg_integer(), String.t()) :: binary()
+  defp get_eip4844_blob_via_blob_sidecars_endpoint(slot, blob_hash) do
+    sidecars_url = BeaconClient.blob_sidecars_url(slot)
+
+    {:ok, fetched_blobs} = http_get_request(sidecars_url, :json, 0, @beacon_non_retryable_statuses)
 
     blobs = Map.get(fetched_blobs, "data", [])
 
@@ -916,10 +998,6 @@ defmodule Indexer.Helper do
     end)
     |> Map.get("blob")
     |> hash_to_binary()
-  rescue
-    reason ->
-      Logger.warning("Cannot get the blob #{blob_hash} from the Beacon Node. Reason: #{inspect(reason)}")
-      nil
   end
 
   @doc """

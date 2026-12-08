@@ -1,10 +1,16 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.SearchControllerTest do
   use BlockScoutWeb.ConnCase
   use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
 
+  import ExUnit.CaptureLog
+
   alias Explorer.Chain.{Address, Block}
   alias Explorer.Tags.AddressTag
   alias Plug.Conn.Query
+
+  @tac_operations_path "/api/v2/tac/operations"
+  @pool_id "0xe63e32b2ae40601662f760d6bf5d771057324fbd97784fe1d3717069f7b75d45"
 
   describe "/search" do
     setup do
@@ -701,8 +707,8 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           assert conn.params["name"] == name
 
           case conn.params["page_token"] do
-            nil -> Plug.Conn.resp(conn, 200, Jason.encode!(metadata_response_1))
-            ^page_token_1 -> Plug.Conn.resp(conn, 200, Jason.encode!(metadata_response_2))
+            nil -> Plug.Conn.resp(conn, 200, Utils.JSON.encode!(metadata_response_1))
+            ^page_token_1 -> Plug.Conn.resp(conn, 200, Utils.JSON.encode!(metadata_response_2))
             _ -> raise "Unexpected page_token"
           end
         end
@@ -736,7 +742,9 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                   ],
                   "icon_url": "https://i.imgur.com/GOfUwCb.jpeg",
                   "docs_url": "https://docs.ens.domains/"
-              }
+              },
+              "protocol_dapp_url": "https://app.ens.domains/",
+              "protocol_dapp_logo": "https://i.imgur.com/ens-logo.png"
           }
       ],
       "next_page_params": null
@@ -846,6 +854,8 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
       ens = Enum.at(response["items"], 0)
       assert ens["address_hash"] == to_string(ens_address)
       assert ens["ens_info"]["name"] == name
+      assert ens["ens_info"]["protocol_dapp_url"] == "https://app.ens.domains/"
+      assert ens["ens_info"]["protocol_dapp_logo"] == "https://i.imgur.com/ens-logo.png"
     end
 
     test "check pagination #4 (ens and metadata tags (complex case) added)", %{conn: conn} do
@@ -1055,8 +1065,8 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           assert conn.params["name"] == name
 
           case conn.params["page_token"] do
-            nil -> Plug.Conn.resp(conn, 200, Jason.encode!(metadata_response_1))
-            ^page_token_1 -> Plug.Conn.resp(conn, 200, Jason.encode!(metadata_response_2))
+            nil -> Plug.Conn.resp(conn, 200, Utils.JSON.encode!(metadata_response_1))
+            ^page_token_1 -> Plug.Conn.resp(conn, 200, Utils.JSON.encode!(metadata_response_2))
             _ -> raise "Unexpected page_token"
           end
         end
@@ -1090,7 +1100,9 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                   ],
                   "icon_url": "https://i.imgur.com/GOfUwCb.jpeg",
                   "docs_url": "https://docs.ens.domains/"
-              }
+              },
+              "protocol_dapp_url": "https://app.ens.domains/",
+              "protocol_dapp_logo": "https://i.imgur.com/ens-logo.png"
           }
       ],
       "next_page_params": null
@@ -1200,6 +1212,8 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
       ens = Enum.at(response["items"], 0)
       assert ens["address_hash"] == to_string(ens_address)
       assert ens["ens_info"]["name"] == name
+      assert ens["ens_info"]["protocol_dapp_url"] == "https://app.ens.domains/"
+      assert ens["ens_info"]["protocol_dapp_logo"] == "https://i.imgur.com/ens-logo.png"
     end
 
     if @chain_type == :default do
@@ -1227,9 +1241,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
               "operation_id": "#{operation_id}",
-              "sender": null,
+              "type": "TON_TAC_TON",
+              "status": "success",
+              "rollback": false,
               "timestamp": "2025-05-14T19:16:38.000Z",
-              "type": "TON_TAC_TON"
+              "sender": null,
+              "error_reason": null
           }
         ],
         "next_page_params": null
@@ -1239,7 +1256,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect_once(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == operation_id
             Plug.Conn.resp(conn, 200, tac_response)
@@ -1254,9 +1271,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                      "priority" => 0,
                      "tac_operation" => %{
                        "operation_id" => operation_id,
-                       "sender" => nil,
+                       "type" => "TON_TAC_TON",
+                       "status" => "success",
+                       "rollback" => false,
                        "timestamp" => "2025-05-14T19:16:38.000Z",
-                       "type" => "TON_TAC_TON"
+                       "sender" => nil,
+                       "error_reason" => nil
                      },
                      "type" => "tac_operation"
                    }
@@ -1284,17 +1304,61 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
 
         operation_id = "0xd06b6d3dbefcd1e4a5bb5806d0fdad87ae963bcc7d48d9a39ed361167958c09b"
 
+        # `next_page_params` is omitted rather than null: the v2 schema does not guarantee the key
         tac_response = """
         {
-          "items": [],
-          "next_page_params": null
+          "items": []
         }
         """
 
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
+          fn conn ->
+            assert conn.params["q"] == operation_id
+            Plug.Conn.resp(conn, 200, tac_response)
+          end
+        )
+
+        request = get(conn, "/api/v2/search?q=#{operation_id}")
+
+        assert %{
+                 "items" => [],
+                 "next_page_params" => nil
+               } == json_response(request, 200)
+      end
+
+      test "degrades gracefully on an unexpected body from TAC microservice", %{conn: conn} do
+        bypass = Bypass.open()
+        tac_envs = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.TACOperationLifecycle)
+
+        Application.put_env(:explorer, Explorer.MicroserviceInterfaces.TACOperationLifecycle,
+          service_url: "http://localhost:#{bypass.port}",
+          enabled: true
+        )
+
+        Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+        on_exit(fn ->
+          Bypass.down(bypass)
+          Application.put_env(:explorer, Explorer.MicroserviceInterfaces.TACOperationLifecycle, tac_envs)
+          Application.put_env(:tesla, :adapter, Explorer.Mock.TeslaAdapter)
+        end)
+
+        operation_id = "0xd06b6d3dbefcd1e4a5bb5806d0fdad87ae963bcc7d48d9a39ed361167958c09b"
+
+        # 200 with a body that has no `items` key, e.g. a mispointed route or an error envelope
+        tac_response = """
+        {
+          "message": "not found"
+        }
+        """
+
+        Bypass.expect(
+          bypass,
+          "GET",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == operation_id
             Plug.Conn.resp(conn, 200, tac_response)
@@ -1335,9 +1399,10 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
               "operation_id": "#{operation_id}",
-              "sender": null,
-              "timestamp": "2025-05-14T19:16:38.000Z",
-              "type": "TON_TAC_TON"
+              "type": "TAC_TON",
+              "status": "pending",
+              "rollback": false,
+              "timestamp": "2025-05-14T19:16:38.000Z"
           }
         ],
         "next_page_params": null
@@ -1347,7 +1412,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == operation_id
             Plug.Conn.resp(conn, 200, tac_response)
@@ -1362,9 +1427,10 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                  "priority" => 0,
                  "tac_operation" => %{
                    "operation_id" => operation_id,
-                   "sender" => nil,
-                   "timestamp" => "2025-05-14T19:16:38.000Z",
-                   "type" => "TON_TAC_TON"
+                   "type" => "TAC_TON",
+                   "status" => "pending",
+                   "rollback" => false,
+                   "timestamp" => "2025-05-14T19:16:38.000Z"
                  },
                  "type" => "tac_operation"
                } in tl(response["items"])
@@ -1404,9 +1470,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
               "operation_id": "#{operation_id}",
-              "sender": null,
+              "type": "TON_TAC",
+              "status": "failed",
+              "rollback": false,
               "timestamp": "2025-05-14T19:16:38.000Z",
-              "type": "TON_TAC_TON"
+              "sender": null,
+              "error_reason": "Insufficient Fee"
           }
         ],
         "next_page_params": null
@@ -1416,7 +1485,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == operation_id
             Plug.Conn.resp(conn, 200, tac_response)
@@ -1431,9 +1500,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                  "priority" => 0,
                  "tac_operation" => %{
                    "operation_id" => operation_id,
-                   "sender" => nil,
+                   "type" => "TON_TAC",
+                   "status" => "failed",
+                   "rollback" => false,
                    "timestamp" => "2025-05-14T19:16:38.000Z",
-                   "type" => "TON_TAC_TON"
+                   "sender" => nil,
+                   "error_reason" => "Insufficient Fee"
                  },
                  "type" => "tac_operation"
                } in tl(response["items"])
@@ -1475,15 +1547,21 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           #{for i <- 10..59, do: """
           {
             "operation_id": "#{operation_id}",
-            "sender": "#{address_hash}",
-            "timestamp": "2025-05-14T19:16:#{i}.000Z",
-            "type": "TON_TAC_TON"
+            "type": "TAC_TON",
+            "status": "success",
+            "rollback": false,
+            "timestamp": "2025-05-14T19:16:#{String.pad_leading(Integer.to_string(i), 2, "0")}.000Z",
+            "sender": {
+              "address": "#{address_hash}",
+              "blockchain": "TAC"
+            },
+            "error_reason": null
           }#{if i == 59, do: "", else: ","}
         """}
           ],
           "next_page_params": {
             "page_token": 1747250219,
-            "page_size": 50
+            "page_items": 50
           }
         }
         """
@@ -1494,15 +1572,21 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           #{for i <- 10..59, do: """
           {
             "operation_id": "#{operation_id}",
-            "sender": "#{address_hash}",
+            "type": "TAC_TON",
+            "status": "success",
+            "rollback": false,
             "timestamp": "#{if i == 0, do: "2025-05-14T19:16:59.000Z", else: "2025-05-14T19:17:#{i}.000Z"}",
-            "type": "TON_TAC_TON"
+            "sender": {
+              "address": "#{address_hash}",
+              "blockchain": "TAC"
+            },
+            "error_reason": null
           }#{if i == 59, do: "", else: ","}
         """}
           ],
           "next_page_params": {
             "page_token": 1747250279,
-            "page_size": 50
+            "page_items": 50
           }
         }
         """
@@ -1512,9 +1596,15 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           "items": [
           {
             "operation_id": "#{operation_id}",
-            "sender": "#{address_hash}",
+            "type": "TAC_TON",
+            "status": "success",
+            "rollback": false,
             "timestamp": "2025-05-14T19:18:01.000Z",
-            "type": "TON_TAC_TON"
+            "sender": {
+              "address": "#{address_hash}",
+              "blockchain": "TAC"
+            },
+            "error_reason": null
           }
           ],
           "next_page_params": null
@@ -1524,7 +1614,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             case conn.params["page_token"] do
               nil -> Plug.Conn.resp(conn, 200, tac_first_response)
@@ -1552,9 +1642,15 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                      "priority" => 0,
                      "tac_operation" => %{
                        "operation_id" => operation_id,
-                       "sender" => address_hash,
+                       "type" => "TAC_TON",
+                       "status" => "success",
+                       "rollback" => false,
                        "timestamp" => "2025-05-14T19:18:01.000Z",
-                       "type" => "TON_TAC_TON"
+                       "sender" => %{
+                         "address" => address_hash,
+                         "blockchain" => "TAC"
+                       },
+                       "error_reason" => nil
                      },
                      "type" => "tac_operation"
                    }
@@ -1585,12 +1681,15 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
               "operation_id": "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-              "type": "ROLLBACK",
+              "type": "TON_TAC_TON",
+              "status": "failed",
+              "rollback": true,
               "timestamp": "2025-06-05T12:21:11.000Z",
               "sender": {
                   "address": "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
                   "blockchain": "TON"
-              }
+              },
+              "error_reason": null
           }
         ],
         "next_page_params": null
@@ -1600,7 +1699,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             case conn.params["q"] do
               expected_q
@@ -1620,110 +1719,59 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           end
         )
 
+        expected_items = [
+          %{
+            "priority" => 0,
+            "tac_operation" => %{
+              "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
+              "type" => "TON_TAC_TON",
+              "status" => "failed",
+              "rollback" => true,
+              "timestamp" => "2025-06-05T12:21:11.000Z",
+              "sender" => %{
+                "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
+                "blockchain" => "TON"
+              },
+              "error_reason" => nil
+            },
+            "type" => "tac_operation"
+          }
+        ]
+
         request =
           get(conn, "/api/v2/search?q=#{URI.encode_www_form("EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response["items"]
+        assert expected_items == response["items"]
 
         request =
           get(conn, "/api/v2/search?q=#{URI.encode_www_form("EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2-Zw8yaoxnXTt")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response["items"]
+        assert expected_items == response["items"]
 
         request =
           get(conn, "/api/v2/search?q=#{URI.encode_www_form("UQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2-Zw8yaoxnSko")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response["items"]
+        assert expected_items == response["items"]
 
         request =
           get(conn, "/api/v2/search?q=#{URI.encode_www_form("kQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2-Zw8yaoxnc9n")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response["items"]
+        assert expected_items == response["items"]
 
         request =
           get(conn, "/api/v2/search?q=#{URI.encode_www_form("0QBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2-Zw8yaoxnZKi")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response["items"]
+        assert expected_items == response["items"]
 
         request =
           get(
@@ -1733,21 +1781,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response["items"]
+        assert expected_items == response["items"]
       end
 
       test "finds TAC operations with transaction and paginates", %{conn: conn} do
@@ -1777,15 +1811,18 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           #{for i <- 0..49, do: """
           {
             "operation_id": "#{operation_id}",
+            "type": "TON_TAC_TON",
+            "status": "success",
+            "rollback": false,
+            "timestamp": "2025-05-14T19:16:#{String.pad_leading(Integer.to_string(i), 2, "0")}.000Z",
             "sender": null,
-            "timestamp": "2025-05-14T19:16:#{i}.000Z",
-            "type": "TON_TAC_TON"
+            "error_reason": null
           }#{if i == 49, do: "", else: ","}
         """}
           ],
           "next_page_params": {
             "page_token": 1747250209,
-            "page_size": 50
+            "page_items": 50
           }
         }
         """
@@ -1795,9 +1832,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
               "operation_id": "#{operation_id}",
-              "sender": null,
+              "type": "TON_TAC_TON",
+              "status": "success",
+              "rollback": false,
               "timestamp": "2025-05-14T19:16:50.000Z",
-              "type": "TON_TAC_TON"
+              "sender": null,
+              "error_reason": null
           }
         ],
         "next_page_params": null
@@ -1807,7 +1847,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             case conn.params["page_token"] do
               nil -> Plug.Conn.resp(conn, 200, tac_first_response)
@@ -1829,9 +1869,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                      "priority" => 0,
                      "tac_operation" => %{
                        "operation_id" => operation_id,
-                       "sender" => nil,
+                       "type" => "TON_TAC_TON",
+                       "status" => "success",
+                       "rollback" => false,
                        "timestamp" => "2025-05-14T19:16:50.000Z",
-                       "type" => "TON_TAC_TON"
+                       "sender" => nil,
+                       "error_reason" => nil
                      },
                      "type" => "tac_operation"
                    }
@@ -1839,6 +1882,127 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                  "next_page_params" => nil
                } == json_response(next_page_request, 200)
       end
+    end
+
+    test "finds ens domain with partial query (without dot)", %{conn: conn} do
+      bypass = Bypass.open()
+      bens_envs = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.BENS)
+      old_chain_id = Application.get_env(:block_scout_web, :chain_id)
+      chain_id = 1
+      Application.put_env(:block_scout_web, :chain_id, chain_id)
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      on_exit(fn ->
+        Bypass.down(bypass)
+        Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS, bens_envs)
+        Application.put_env(:block_scout_web, :chain_id, old_chain_id)
+        Application.put_env(:tesla, :adapter, Explorer.Mock.TeslaAdapter)
+      end)
+
+      Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS,
+        service_url: "http://localhost:#{bypass.port}",
+        enabled: true
+      )
+
+      partial_name = "vitalik"
+      full_name = "vitalik.eth"
+      ens_address = insert(:address)
+
+      ens_response = """
+      {
+      "items": [
+          {
+              "id": "0xee6c4522aab0003e8d14cd40a6af439055fd2577951148c14b6cea9a53475835",
+              "name": "#{full_name}",
+              "resolved_address": {
+                  "hash": "#{to_string(ens_address)}"
+              },
+              "owner": {
+                  "hash": "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+              },
+              "wrapped_owner": null,
+              "registration_date": "2017-06-18T08:39:14.000Z",
+              "expiry_date": null,
+              "protocol": {
+                  "id": "ens",
+                  "short_name": "ENS",
+                  "title": "Ethereum Name Service"
+              }
+          }
+      ],
+      "next_page_params": null
+      }
+      """
+
+      Bypass.expect(
+        bypass,
+        "GET",
+        "/api/v1/1/domains%3Alookup",
+        fn conn ->
+          assert conn.params["name"] == partial_name
+          Plug.Conn.resp(conn, 200, ens_response)
+        end
+      )
+
+      request = get(conn, "/api/v2/search?q=#{partial_name}")
+      assert response = json_response(request, 200)
+
+      assert Enum.at(response["items"], 0)["type"] == "ens_domain"
+      assert Enum.at(response["items"], 0)["ens_info"]["name"] == full_name
+      assert Enum.at(response["items"], 0)["address_hash"] == to_string(ens_address)
+    end
+
+    test "finds a pool by pool ID", %{conn: conn} do
+      bypass = setup_contracts_info(enabled: true)
+
+      Bypass.expect_once(
+        bypass,
+        "GET",
+        "/api/v1/chains/1/pools",
+        fn conn ->
+          assert conn.params["query"] == @pool_id
+          Plug.Conn.resp(conn, 200, Utils.JSON.encode!(%{"items" => [pool_response()], "next_page_params" => nil}))
+        end
+      )
+
+      request = get(conn, "/api/v2/search?q=#{@pool_id}")
+
+      assert %{
+               "items" => [
+                 %{
+                   "type" => "pool",
+                   "pool" => pool_response(),
+                   "priority" => 0
+                 }
+               ],
+               "next_page_params" => nil
+             } == json_response(request, 200)
+    end
+
+    test "degrades gracefully on an error from contracts-info microservice", %{conn: conn} do
+      bypass = setup_contracts_info(enabled: true)
+
+      Bypass.expect_once(bypass, "GET", "/api/v1/chains/1/pools", fn conn ->
+        Plug.Conn.resp(conn, 500, "")
+      end)
+
+      request = get(conn, "/api/v2/search?q=#{@pool_id}")
+
+      assert %{"items" => [], "next_page_params" => nil} == json_response(request, 200)
+    end
+
+    test "does not call contracts-info microservice when chain specifier is not configured", %{conn: conn} do
+      _bypass = setup_contracts_info(enabled: true)
+      Application.put_env(:block_scout_web, :chain_id, nil)
+
+      log =
+        capture_log(fn ->
+          request = get(conn, "/api/v2/search?q=#{@pool_id}")
+
+          assert %{"items" => [], "next_page_params" => nil} == json_response(request, 200)
+        end)
+
+      assert log =~ "chain specifier is not configured"
     end
   end
 
@@ -1863,8 +2027,6 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
 
     test "finds non-consensus block by hash", %{conn: conn} do
       %Block{hash: hash} = insert(:block, consensus: false)
-
-      conn = get(conn, "/search?q=#{hash}")
 
       hash = to_string(hash)
 
@@ -1937,6 +2099,73 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
       request = get(conn, "/api/v2/search/check-redirect?q=qwerty")
 
       %{"redirect" => false, "type" => nil, "parameter" => nil} = json_response(request, 200)
+    end
+
+    test "finds resolved address of ens domain with partial query (without dot)", %{conn: conn} do
+      bypass = Bypass.open()
+      bens_envs = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.BENS)
+      old_chain_id = Application.get_env(:block_scout_web, :chain_id)
+      chain_id = 1
+      Application.put_env(:block_scout_web, :chain_id, chain_id)
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      on_exit(fn ->
+        Bypass.down(bypass)
+        Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS, bens_envs)
+        Application.put_env(:block_scout_web, :chain_id, old_chain_id)
+        Application.put_env(:tesla, :adapter, Explorer.Mock.TeslaAdapter)
+      end)
+
+      Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS,
+        service_url: "http://localhost:#{bypass.port}",
+        enabled: true
+      )
+
+      partial_name = "vitalik"
+      full_name = "vitalik.eth"
+      ens_address = insert(:address)
+      ens_address_hash_string = to_string(ens_address)
+
+      ens_response = """
+      {
+      "items": [
+          {
+              "id": "0xee6c4522aab0003e8d14cd40a6af439055fd2577951148c14b6cea9a53475835",
+              "name": "#{full_name}",
+              "resolved_address": {
+                  "hash": "#{ens_address_hash_string}"
+              },
+              "owner": {
+                  "hash": "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+              },
+              "wrapped_owner": null,
+              "registration_date": "2017-06-18T08:39:14.000Z",
+              "expiry_date": null,
+              "protocol": {
+                  "id": "ens",
+                  "short_name": "ENS",
+                  "title": "Ethereum Name Service"
+              }
+          }
+      ],
+      "next_page_params": null
+      }
+      """
+
+      Bypass.expect(
+        bypass,
+        "GET",
+        "/api/v1/1/domains%3Alookup",
+        fn conn ->
+          assert conn.params["name"] == partial_name
+          Plug.Conn.resp(conn, 200, ens_response)
+        end
+      )
+
+      request = get(conn, "/api/v2/search/check-redirect?q=#{partial_name}")
+
+      assert %{"redirect" => true, "type" => "address", "parameter" => ^ens_address_hash_string} =
+               json_response(request, 200)
     end
   end
 
@@ -2122,7 +2351,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         fn conn ->
           assert conn.params["name"] == name
 
-          Plug.Conn.resp(conn, 200, Jason.encode!(metadata_response))
+          Plug.Conn.resp(conn, 200, Utils.JSON.encode!(metadata_response))
         end
       )
 
@@ -2152,7 +2381,9 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                   ],
                   "icon_url": "https://i.imgur.com/GOfUwCb.jpeg",
                   "docs_url": "https://docs.ens.domains/"
-              }
+              },
+              "protocol_dapp_url": "https://app.ens.domains/",
+              "protocol_dapp_logo": "https://i.imgur.com/ens-logo.png"
           }
       ],
       "next_page_params": null
@@ -2206,6 +2437,75 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
              end)
     end
 
+    test "finds ens domain with partial query (without dot)", %{conn: conn} do
+      bypass = Bypass.open()
+      bens_envs = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.BENS)
+      old_chain_id = Application.get_env(:block_scout_web, :chain_id)
+      chain_id = 1
+      Application.put_env(:block_scout_web, :chain_id, chain_id)
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      on_exit(fn ->
+        Bypass.down(bypass)
+        Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS, bens_envs)
+        Application.put_env(:block_scout_web, :chain_id, old_chain_id)
+        Application.put_env(:tesla, :adapter, Explorer.Mock.TeslaAdapter)
+      end)
+
+      Application.put_env(:explorer, Explorer.MicroserviceInterfaces.BENS,
+        service_url: "http://localhost:#{bypass.port}",
+        enabled: true
+      )
+
+      partial_name = "vitalik"
+      full_name = "vitalik.eth"
+      ens_address = insert(:address)
+
+      ens_response = """
+      {
+      "items": [
+          {
+              "id": "0xee6c4522aab0003e8d14cd40a6af439055fd2577951148c14b6cea9a53475835",
+              "name": "#{full_name}",
+              "resolved_address": {
+                  "hash": "#{to_string(ens_address)}"
+              },
+              "owner": {
+                  "hash": "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+              },
+              "wrapped_owner": null,
+              "registration_date": "2017-06-18T08:39:14.000Z",
+              "expiry_date": null,
+              "protocol": {
+                  "id": "ens",
+                  "short_name": "ENS",
+                  "title": "Ethereum Name Service"
+              }
+          }
+      ],
+      "next_page_params": null
+      }
+      """
+
+      Bypass.expect(
+        bypass,
+        "GET",
+        "/api/v1/1/domains%3Alookup",
+        fn conn ->
+          assert conn.params["name"] == partial_name
+          Plug.Conn.resp(conn, 200, ens_response)
+        end
+      )
+
+      request = get(conn, "/api/v2/search/quick?q=#{partial_name}")
+      response = json_response(request, 200)
+
+      ens_result = response |> Enum.find(fn item -> item["type"] == "ens_domain" end)
+      assert ens_result != nil
+      assert ens_result["ens_info"]["name"] == full_name
+      assert ens_result["address_hash"] == to_string(ens_address)
+    end
+
     if @chain_type == :default do
       test "finds a TAC operation", %{conn: conn} do
         bypass = Bypass.open()
@@ -2231,9 +2531,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
             "operation_id": "#{operation_id}",
-            "sender": null,
+            "type": "TON_TAC_TON",
+            "status": "success",
+            "rollback": false,
             "timestamp": "2025-05-14T19:16:38.000Z",
-            "type": "TON_TAC_TON"
+            "sender": null,
+            "error_reason": null
           }
         ],
         "next_page_params": null
@@ -2243,7 +2546,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == operation_id
             Plug.Conn.resp(conn, 200, tac_response)
@@ -2257,9 +2560,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                    "priority" => 0,
                    "tac_operation" => %{
                      "operation_id" => operation_id,
-                     "sender" => nil,
+                     "type" => "TON_TAC_TON",
+                     "status" => "success",
+                     "rollback" => false,
                      "timestamp" => "2025-05-14T19:16:38.000Z",
-                     "type" => "TON_TAC_TON"
+                     "sender" => nil,
+                     "error_reason" => nil
                    },
                    "type" => "tac_operation"
                  }
@@ -2292,9 +2598,10 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
               "operation_id": "#{operation_id}",
-              "sender": null,
-              "timestamp": "2025-05-14T19:16:38.000Z",
-              "type": "TON_TAC_TON"
+              "type": "TAC_TON",
+              "status": "pending",
+              "rollback": false,
+              "timestamp": "2025-05-14T19:16:38.000Z"
           }
         ],
         "next_page_params": null
@@ -2304,7 +2611,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == operation_id
             Plug.Conn.resp(conn, 200, tac_response)
@@ -2319,9 +2626,10 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                  "priority" => 0,
                  "tac_operation" => %{
                    "operation_id" => operation_id,
-                   "sender" => nil,
-                   "timestamp" => "2025-05-14T19:16:38.000Z",
-                   "type" => "TON_TAC_TON"
+                   "type" => "TAC_TON",
+                   "status" => "pending",
+                   "rollback" => false,
+                   "timestamp" => "2025-05-14T19:16:38.000Z"
                  },
                  "type" => "tac_operation"
                } in tl(response)
@@ -2361,9 +2669,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
               "operation_id": "#{operation_id}",
-              "sender": null,
+              "type": "TON_TAC",
+              "status": "failed",
+              "rollback": false,
               "timestamp": "2025-05-14T19:16:38.000Z",
-              "type": "TON_TAC_TON"
+              "sender": null,
+              "error_reason": "Insufficient Fee"
           }
         ],
         "next_page_params": null
@@ -2373,7 +2684,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == operation_id
             Plug.Conn.resp(conn, 200, tac_response)
@@ -2388,9 +2699,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                  "priority" => 0,
                  "tac_operation" => %{
                    "operation_id" => operation_id,
-                   "sender" => nil,
+                   "type" => "TON_TAC",
+                   "status" => "failed",
+                   "rollback" => false,
                    "timestamp" => "2025-05-14T19:16:38.000Z",
-                   "type" => "TON_TAC_TON"
+                   "sender" => nil,
+                   "error_reason" => "Insufficient Fee"
                  },
                  "type" => "tac_operation"
                } in tl(response)
@@ -2433,15 +2747,21 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
             #{for i <- 0..49, do: """
             {
               "operation_id": "#{operation_id}",
-              "sender": "#{address_hash}",
-              "timestamp": "2025-05-14T19:16:#{i}.000Z",
-              "type": "TON_TAC_TON"
+              "type": "TAC_TON",
+              "status": "success",
+              "rollback": false,
+              "timestamp": "2025-05-14T19:16:#{String.pad_leading(Integer.to_string(i), 2, "0")}.000Z",
+              "sender": {
+                "address": "#{address_hash}",
+                "blockchain": "TAC"
+              },
+              "error_reason": null
             }#{if i == 49, do: "", else: ","}
           """}
             ],
             "next_page_params": {
               "page_token": "2025-05-14T19:16:49.000Z",
-              "page_size": 50
+              "page_items": 50
             }
           }
           """
@@ -2449,7 +2769,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == address_hash
 
@@ -2479,9 +2799,15 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                 "priority" => 0,
                 "tac_operation" => %{
                   "operation_id" => operation_id,
-                  "sender" => address_hash,
-                  "timestamp" => "2025-05-14T19:16:#{i}.000Z",
-                  "type" => "TON_TAC_TON"
+                  "type" => "TAC_TON",
+                  "status" => "success",
+                  "rollback" => false,
+                  "timestamp" => "2025-05-14T19:16:#{String.pad_leading(Integer.to_string(i), 2, "0")}.000Z",
+                  "sender" => %{
+                    "address" => address_hash,
+                    "blockchain" => "TAC"
+                  },
+                  "error_reason" => nil
                 },
                 "type" => "tac_operation"
               }
@@ -2513,12 +2839,15 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         "items": [
           {
               "operation_id": "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-              "type": "ROLLBACK",
+              "type": "TON_TAC_TON",
+              "status": "failed",
+              "rollback": true,
               "timestamp": "2025-06-05T12:21:11.000Z",
               "sender": {
                   "address": "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
                   "blockchain": "TON"
-              }
+              },
+              "error_reason": null
           }
         ],
         "next_page_params": null
@@ -2528,7 +2857,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             case conn.params["q"] do
               expected_q
@@ -2548,110 +2877,59 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           end
         )
 
+        expected_items = [
+          %{
+            "priority" => 0,
+            "tac_operation" => %{
+              "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
+              "type" => "TON_TAC_TON",
+              "status" => "failed",
+              "rollback" => true,
+              "timestamp" => "2025-06-05T12:21:11.000Z",
+              "sender" => %{
+                "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
+                "blockchain" => "TON"
+              },
+              "error_reason" => nil
+            },
+            "type" => "tac_operation"
+          }
+        ]
+
         request =
           get(conn, "/api/v2/search/quick?q=#{URI.encode_www_form("EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response
+        assert expected_items == response
 
         request =
           get(conn, "/api/v2/search/quick?q=#{URI.encode_www_form("EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2-Zw8yaoxnXTt")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response
+        assert expected_items == response
 
         request =
           get(conn, "/api/v2/search/quick?q=#{URI.encode_www_form("UQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2-Zw8yaoxnSko")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response
+        assert expected_items == response
 
         request =
           get(conn, "/api/v2/search/quick?q=#{URI.encode_www_form("kQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2-Zw8yaoxnc9n")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response
+        assert expected_items == response
 
         request =
           get(conn, "/api/v2/search/quick?q=#{URI.encode_www_form("0QBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2-Zw8yaoxnZKi")}")
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response
+        assert expected_items == response
 
         request =
           get(
@@ -2661,21 +2939,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
 
         assert response = json_response(request, 200)
 
-        assert [
-                 %{
-                   "priority" => 0,
-                   "tac_operation" => %{
-                     "operation_id" => "0xcdbc69a2d42c796bb8d6c2db76f366baa93f0ce5badcf8ed766f686b0f734612",
-                     "sender" => %{
-                       "address" => "EQBnVg4x6uTCa8jlrh8YXyWpnJJ3oxxrdBQ2+Zw8yaoxnXTt",
-                       "blockchain" => "TON"
-                     },
-                     "timestamp" => "2025-06-05T12:21:11.000Z",
-                     "type" => "ROLLBACK"
-                   },
-                   "type" => "tac_operation"
-                 }
-               ] == response
+        assert expected_items == response
       end
 
       test "finds a lot if TAC operations with transaction", %{conn: conn} do
@@ -2707,15 +2971,18 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
           #{for i <- 0..49, do: """
           {
             "operation_id": "#{operation_id}",
+            "type": "TON_TAC_TON",
+            "status": "success",
+            "rollback": false,
+            "timestamp": "2025-05-14T19:16:#{String.pad_leading(Integer.to_string(i), 2, "0")}.000Z",
             "sender": null,
-            "timestamp": "2025-05-14T19:16:#{i}.000Z",
-            "type": "TON_TAC_TON"
+            "error_reason": null
           }#{if i == 49, do: "", else: ","}
         """}
           ],
           "next_page_params": {
             "page_token": "2025-05-14T19:16:49.000Z",
-            "page_size": 50
+            "page_items": 50
           }
         }
         """
@@ -2723,7 +2990,7 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
         Bypass.expect(
           bypass,
           "GET",
-          "/api/v1/tac/operations",
+          @tac_operations_path,
           fn conn ->
             assert conn.params["q"] == operation_id
 
@@ -2748,9 +3015,12 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
                 "priority" => 0,
                 "tac_operation" => %{
                   "operation_id" => operation_id,
+                  "type" => "TON_TAC_TON",
+                  "status" => "success",
+                  "rollback" => false,
+                  "timestamp" => "2025-05-14T19:16:#{String.pad_leading(Integer.to_string(i), 2, "0")}.000Z",
                   "sender" => nil,
-                  "timestamp" => "2025-05-14T19:16:#{i}.000Z",
-                  "type" => "TON_TAC_TON"
+                  "error_reason" => nil
                 },
                 "type" => "tac_operation"
               }
@@ -2765,5 +3035,75 @@ defmodule BlockScoutWeb.API.V2.SearchControllerTest do
       request = get(conn, "/api/v2/search/quick?q=qwertyuioiuytrewertyuioiuytrertyuio")
       assert [] = json_response(request, 200)
     end
+
+    test "finds a pool by pool ID using the configured chain specifier", %{conn: conn} do
+      bypass = setup_contracts_info(enabled: true, chain_specifier: "1:main")
+
+      Bypass.expect_once(
+        bypass,
+        "GET",
+        "/api/v1/chains/1:main/pools",
+        fn conn ->
+          assert conn.params["query"] == @pool_id
+          Plug.Conn.resp(conn, 200, Utils.JSON.encode!(%{"items" => [pool_response()], "next_page_params" => nil}))
+        end
+      )
+
+      request = get(conn, "/api/v2/search/quick?q=#{@pool_id}")
+
+      assert [
+               %{
+                 "type" => "pool",
+                 "pool" => pool_response(),
+                 "priority" => 0
+               }
+             ] == json_response(request, 200)
+    end
+  end
+
+  defp setup_contracts_info(config) do
+    bypass = Bypass.open()
+    contracts_info_envs = Application.get_env(:explorer, Explorer.MicroserviceInterfaces.ContractsInfo)
+    old_chain_id = Application.get_env(:block_scout_web, :chain_id)
+
+    Application.put_env(
+      :explorer,
+      Explorer.MicroserviceInterfaces.ContractsInfo,
+      Keyword.put(config, :service_url, "http://localhost:#{bypass.port}")
+    )
+
+    Application.put_env(:block_scout_web, :chain_id, 1)
+
+    on_exit(fn ->
+      Bypass.down(bypass)
+      Application.put_env(:explorer, Explorer.MicroserviceInterfaces.ContractsInfo, contracts_info_envs)
+      Application.put_env(:block_scout_web, :chain_id, old_chain_id)
+    end)
+
+    bypass
+  end
+
+  defp pool_response do
+    %{
+      "pool_id" => @pool_id,
+      "contract_address" => @pool_id,
+      "chain_id" => "1",
+      "is_contract" => false,
+      "base_token_address" => "0x6c3ea9036406852006290770bedfcaba0e23a0e8",
+      "base_token_symbol" => "PYUSD",
+      "base_token_icon_url" => "https://coin-images.coingecko.com/coins/images/31212/large/PYUSD_Token_Logo_2x.png",
+      "quote_token_address" => "0xdc035d45d973e3ec169d2276ddab16f1e407384f",
+      "quote_token_symbol" => "USDC",
+      "quote_token_icon_url" => nil,
+      "base_token_fully_diluted_valuation_usd" => "1926310355.97568",
+      "base_token_market_cap_usd" => "3002763034.79385",
+      "quote_token_fully_diluted_valuation_usd" => nil,
+      "quote_token_market_cap_usd" => nil,
+      "fee" => nil,
+      "liquidity" => "99679489.8565",
+      "volume_usd_24h" => "70347842.2947911",
+      "dex" => %{"id" => "uniswap-v4-ethereum", "name" => "Uniswap V4 (Ethereum)"},
+      "coin_gecko_terminal_url" => "https://www.geckoterminal.com/eth/pools/#{@pool_id}"
+    }
   end
 end

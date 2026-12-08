@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Migrator.RecoveryWETHTokenTransfers do
   @moduledoc """
   Recovers WETH token transfers that were accidentally deleted from the database by previous version of Explorer.Migrator.SanitizeIncorrectWETHTokenTransfers.
@@ -10,7 +11,7 @@ defmodule Indexer.Migrator.RecoveryWETHTokenTransfers do
   import Ecto.Query
 
   alias Explorer.{Chain, Repo}
-  alias Explorer.Chain.{Log, TokenTransfer}
+  alias Explorer.Chain.{Block, Log, TokenTransfer}
   alias Explorer.Migrator.MigrationStatus
   alias Indexer.Transform.TokenTransfers
 
@@ -32,8 +33,8 @@ defmodule Indexer.Migrator.RecoveryWETHTokenTransfers do
         {:stop, :normal, state}
 
       migration_status ->
-        max_block_number = Chain.fetch_max_block_number()
-        min_block_number = Chain.fetch_min_block_number()
+        max_block_number = Block.fetch_max_block_number()
+        min_block_number = Block.fetch_min_block_number()
 
         state =
           (migration_status && migration_status.meta) ||
@@ -110,13 +111,21 @@ defmodule Indexer.Migrator.RecoveryWETHTokenTransfers do
     base_query = from(log in Log, as: :log)
 
     base_query
+    |> Log.join_transaction_query()
+    |> Log.join_address_mapping_query()
+    |> Log.join_first_topic_query()
     |> where(^Log.first_topic_is_deposit_or_withdrawal_signature())
     |> apply_block_number_condition(max_block_number)
     |> apply_transaction_hash_condition(transaction_hash)
-    |> group_by([log], [log.transaction_hash, log.address_hash, log.first_topic, log.second_topic])
+    |> group_by([log], [
+      as(:transaction).hash,
+      coalesce(log.address_hash, as(:address_mapping).address_hash),
+      coalesce(log.first_topic, as(:first_topic).value),
+      log.second_topic
+    ])
     |> having([log], count(log) > 1)
-    |> order_by([log], asc: log.transaction_hash)
-    |> select([log], log.transaction_hash)
+    |> order_by([log], asc: as(:transaction).hash)
+    |> select([log], as(:transaction).hash)
   end
 
   defp apply_block_number_condition(query, 0), do: query |> where([log], log.block_number == 0)
@@ -133,7 +142,7 @@ defmodule Indexer.Migrator.RecoveryWETHTokenTransfers do
   defp apply_transaction_hash_condition(query, transaction_hash),
     do:
       query
-      |> where([log], log.transaction_hash > ^transaction_hash)
+      |> where(as(:transaction).hash > ^transaction_hash)
 
   @spec run_task([any()]) :: any()
   defp run_task(batch), do: Task.async(fn -> update_batch(batch) end)
@@ -143,14 +152,17 @@ defmodule Indexer.Migrator.RecoveryWETHTokenTransfers do
 
     %{token_transfers: token_transfers} =
       base_query
-      |> where([log], log.transaction_hash in ^batch)
+      |> Log.join_transaction_query()
+      |> where(as(:transaction).hash in ^batch)
       |> join(:left, [log], tt in TokenTransfer,
         on:
-          log.transaction_hash == tt.transaction_hash and log.index == tt.log_index and log.block_hash == tt.block_hash
+          as(:transaction).hash == tt.transaction_hash and log.index == tt.log_index and
+            as(:transaction).block_hash == tt.block_hash
       )
-      |> where([log, tt], is_nil(tt))
+      |> where([log, t, tt], is_nil(tt))
       |> where(^Log.first_topic_is_deposit_or_withdrawal_signature())
       |> Repo.all(timeout: :infinity)
+      |> Log.prepare_optimized_fields()
       |> Enum.map(fn %Log{} = log ->
         %Log{
           log

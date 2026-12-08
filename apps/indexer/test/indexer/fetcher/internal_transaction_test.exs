@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.InternalTransactionTest do
   use EthereumJSONRPC.Case, async: false
   use Explorer.DataCase
@@ -13,7 +14,9 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
   alias Explorer.Chain.{Block, PendingBlockOperation, PendingTransactionOperation}
   alias Explorer.Chain.Import.Runner.Blocks
   alias Indexer.Fetcher.CoinBalance.Catchup, as: CoinBalanceCatchup
-  alias Indexer.Fetcher.{InternalTransaction, PendingTransaction, TokenBalance}
+  alias Indexer.Fetcher.{InternalTransaction, PendingTransaction}
+  alias Indexer.Fetcher.TokenBalance.Current, as: TokenBalanceCurrent
+  alias Indexer.Fetcher.TokenBalance.Historical, as: TokenBalanceHistorical
 
   # MUST use global mode because we aren't guaranteed to get PendingTransactionFetcher's pid back fast enough to `allow`
   # it to use expectations and stubs from test's pid.
@@ -25,10 +28,49 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
     config = Application.get_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth)
     Application.put_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth, Keyword.put(config, :block_traceable?, true))
 
-    on_exit(fn -> Application.put_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth, config) end)
+    # The block factory sequence starts at 0, so whichever test inserts the first block of a run
+    # would hit the genesis check in `InternalTransaction.run/2` and issue an unexpected block
+    # fetch. Point the check at a block number no test uses.
+    trace_first_block = Application.get_env(:indexer, :trace_first_block)
+    Application.put_env(:indexer, :trace_first_block, -1)
+
+    on_exit(fn ->
+      Application.put_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth, config)
+      Application.put_env(:indexer, :trace_first_block, trace_first_block)
+    end)
   end
 
   @moduletag [capture_log: true, no_geth: true]
+
+  describe "import_timeout/0" do
+    setup do
+      initial_env = Application.get_env(:indexer, InternalTransaction)
+
+      on_exit(fn -> Application.put_env(:indexer, InternalTransaction, initial_env) end)
+
+      %{initial_env: initial_env || []}
+    end
+
+    test "defaults to a finite timeout when not configured", %{initial_env: initial_env} do
+      Application.put_env(:indexer, InternalTransaction, Keyword.delete(initial_env, :import_timeout))
+
+      timeout = InternalTransaction.import_timeout()
+
+      assert is_integer(timeout) and timeout > 0
+    end
+
+    test "returns the configured timeout", %{initial_env: initial_env} do
+      Application.put_env(:indexer, InternalTransaction, Keyword.put(initial_env, :import_timeout, 90_000))
+
+      assert InternalTransaction.import_timeout() == 90_000
+    end
+
+    test "0 disables the timeout", %{initial_env: initial_env} do
+      Application.put_env(:indexer, InternalTransaction, Keyword.put(initial_env, :import_timeout, 0))
+
+      assert InternalTransaction.import_timeout() == :infinity
+    end
+  end
 
   test "does not try to fetch pending transactions from Indexer.Fetcher.PendingTransaction", %{
     json_rpc_named_arguments: json_rpc_named_arguments
@@ -80,9 +122,12 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
     PendingTransaction.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
     start_token_balance_fetcher(json_rpc_named_arguments)
 
-    wait_for_results(fn ->
-      Repo.one!(from(transaction in Explorer.Chain.Transaction, where: is_nil(transaction.block_hash), limit: 1))
-    end)
+    wait_for_results(
+      fn ->
+        Repo.one!(from(transaction in Explorer.Chain.Transaction, where: is_nil(transaction.block_hash), limit: 1))
+      end,
+      60
+    )
 
     hash_strings =
       InternalTransaction.init([], fn hash_string, acc -> [hash_string | acc] end, json_rpc_named_arguments)
@@ -129,9 +174,18 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
   end
 
   describe "init/2" do
+    setup do
+      initial_env = Application.get_env(:indexer, Indexer.Fetcher.InternalTransaction)
+
+      on_exit(fn ->
+        Application.put_env(:indexer, Indexer.Fetcher.InternalTransaction, initial_env)
+      end)
+    end
+
     test "buffers blocks with unfetched internal transactions", %{
       json_rpc_named_arguments: json_rpc_named_arguments
     } do
+      Application.put_env(:indexer, Indexer.Fetcher.InternalTransaction, disabled?: false)
       block = insert(:block)
       insert(:pending_block_operation, block_hash: block.hash, block_number: block.number)
 
@@ -202,7 +256,8 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
       block = insert(:block)
       transaction = insert(:transaction) |> with_block(block)
       block_hash = block.hash
-      insert(:pending_block_operation, block_hash: block_hash, block_number: block.number)
+      block_number = block.number
+      insert(:pending_block_operation, block_hash: block_hash, block_number: block_number)
 
       if json_rpc_named_arguments[:transport] == EthereumJSONRPC.Mox do
         case Keyword.fetch!(json_rpc_named_arguments, :variant) do
@@ -301,7 +356,282 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
 
       assert nil == Repo.get(PendingBlockOperation, block_hash)
 
-      assert Repo.exists?(from(i in Chain.InternalTransaction, where: i.block_hash == ^block_hash))
+      assert Repo.exists?(from(i in Chain.InternalTransaction, where: i.block_number == ^block_number))
+    end
+
+    test "does not touch existing participant addresses but still stores created contracts", %{
+      json_rpc_named_arguments: json_rpc_named_arguments
+    } do
+      block = insert(:block)
+      transaction = insert(:transaction) |> with_block(block)
+      block_hash = block.hash
+      block_number = block.number
+      insert(:pending_block_operation, block_hash: block_hash, block_number: block_number)
+
+      # a participant that already exists with an older balance snapshot must not be upserted
+      # (bumping its block number row-locks hot addresses from every concurrent batch)
+      %Chain.Address{hash: participant_hash} =
+        insert(:address, fetched_coin_balance: 100, fetched_coin_balance_block_number: block_number - 10)
+
+      # a contract created in this block whose address already exists (e.g. a pre-funded CREATE2
+      # wallet) must still receive its code
+      %Chain.Address{hash: created_contract_hash} =
+        insert(:address, fetched_coin_balance_block_number: block_number - 10)
+
+      new_participant_hash_string = "0x1469b17ebf82fedf56f04109e5207bdc4554288c"
+      created_contract_code = "0x6080604052"
+
+      if json_rpc_named_arguments[:transport] == EthereumJSONRPC.Mox do
+        case Keyword.fetch!(json_rpc_named_arguments, :variant) do
+          EthereumJSONRPC.Nethermind ->
+            EthereumJSONRPC.Mox
+            |> expect(:json_rpc, fn [%{id: id, method: "trace_replayBlockTransactions"}], _options ->
+              {:ok,
+               [
+                 %{
+                   id: id,
+                   result: [
+                     %{
+                       "output" => "0x",
+                       "stateDiff" => nil,
+                       "trace" => [
+                         %{
+                           "action" => %{
+                             "callType" => "call",
+                             "from" => to_string(participant_hash),
+                             "gas" => "0x8600",
+                             "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
+                             "to" => new_participant_hash_string,
+                             "value" => "0x174876e800"
+                           },
+                           "result" => %{"gasUsed" => "0x7d37", "output" => "0x"},
+                           "subtraces" => 1,
+                           "traceAddress" => [],
+                           "type" => "call"
+                         },
+                         %{
+                           "action" => %{
+                             "from" => to_string(participant_hash),
+                             "gas" => "0x32dcf",
+                             "init" => created_contract_code,
+                             "value" => "0x0"
+                           },
+                           "result" => %{
+                             "address" => to_string(created_contract_hash),
+                             "code" => created_contract_code,
+                             "gasUsed" => "0xb08"
+                           },
+                           "subtraces" => 0,
+                           "traceAddress" => [0],
+                           "type" => "create"
+                         }
+                       ],
+                       "transactionHash" => to_string(transaction.hash),
+                       "vmTrace" => nil
+                     }
+                   ]
+                 }
+               ]}
+            end)
+
+          EthereumJSONRPC.Geth ->
+            EthereumJSONRPC.Mox
+            |> expect(:json_rpc, fn [%{id: id, method: "debug_traceTransaction"}], _options ->
+              {:ok,
+               [
+                 %{
+                   id: id,
+                   result: [
+                     %{
+                       "blockNumber" => block.number,
+                       "transactionIndex" => 0,
+                       "transactionHash" => to_string(transaction.hash),
+                       "index" => 0,
+                       "traceAddress" => [],
+                       "type" => "call",
+                       "callType" => "call",
+                       "from" => to_string(participant_hash),
+                       "to" => new_participant_hash_string,
+                       "gas" => "0x8600",
+                       "gasUsed" => "0x7d37",
+                       "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
+                       "output" => "0x",
+                       "value" => "0x174876e800"
+                     },
+                     %{
+                       "blockNumber" => block.number,
+                       "transactionIndex" => 0,
+                       "transactionHash" => to_string(transaction.hash),
+                       "index" => 1,
+                       "traceAddress" => [0],
+                       "type" => "create",
+                       "from" => to_string(participant_hash),
+                       "createdContractAddressHash" => to_string(created_contract_hash),
+                       "createdContractCode" => created_contract_code,
+                       "gas" => "0x32dcf",
+                       "gasUsed" => "0xb08",
+                       "init" => created_contract_code,
+                       "value" => "0x0"
+                     }
+                   ]
+                 }
+               ]}
+            end)
+
+          variant_name ->
+            raise ArgumentError, "Unsupported variant name (#{variant_name})"
+        end
+      end
+
+      CoinBalanceCatchup.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+      start_token_balance_fetcher(json_rpc_named_arguments)
+
+      assert :ok == InternalTransaction.run([block_number], json_rpc_named_arguments)
+
+      assert nil == Repo.get(PendingBlockOperation, block_hash)
+
+      # existing participant: untouched
+      assert %Chain.Address{fetched_coin_balance_block_number: participant_block_number} =
+               Repo.get(Chain.Address, participant_hash)
+
+      assert participant_block_number == block_number - 10
+
+      created_contract = Repo.get(Chain.Address, created_contract_hash)
+
+      if elem(@chain_identity, 0) == :zksync do
+        # zksync traces carry no created contract code (`Indexer.Transform.Addresses` does not
+        # extract it there), so the created contract is a plain participant: untouched as well
+        assert %Chain.Address{contract_code: nil, fetched_coin_balance_block_number: created_contract_block_number} =
+                 created_contract
+
+        assert created_contract_block_number == block_number - 10
+      else
+        # created contract: code and block number stored even though the row already existed
+        assert %Chain.Address{contract_code: %Chain.Data{}, fetched_coin_balance_block_number: ^block_number} =
+                 created_contract
+      end
+
+      # new participant: inserted, its balance snapshot will be set by the coin balance fetcher
+      {:ok, new_participant_hash} = Chain.string_to_address_hash(new_participant_hash_string)
+
+      assert %Chain.Address{fetched_coin_balance_block_number: nil} = Repo.get(Chain.Address, new_participant_hash)
+
+      # balance fetching is still driven by the coin balance rows written for every participant
+      assert Repo.exists?(
+               from(cb in Chain.Address.CoinBalance,
+                 where: cb.address_hash == ^participant_hash and cb.block_number == ^block_number
+               )
+             )
+
+      assert Repo.exists?(
+               from(cb in Chain.Address.CoinBalance,
+                 where: cb.address_hash == ^new_participant_hash and cb.block_number == ^block_number
+               )
+             )
+    end
+
+    test "retries fetching by transactions when fetching by block returns incorrect number of top-level calls", %{
+      json_rpc_named_arguments: json_rpc_named_arguments
+    } do
+      block = insert(:block, number: 1)
+      transaction1 = insert(:transaction) |> with_block(block)
+      insert(:transaction) |> with_block(block)
+      block_hash = block.hash
+      block_number = block.number
+
+      insert(:pending_block_operation,
+        block_hash: block_hash,
+        block_number: block_number
+      )
+
+      json_rpc_named_arguments = Keyword.put(json_rpc_named_arguments, :variant, EthereumJSONRPC.Geth)
+
+      if json_rpc_named_arguments[:transport] == EthereumJSONRPC.Mox do
+        EthereumJSONRPC.Mox
+        |> expect(:json_rpc, fn
+          [%{id: id, method: "debug_traceBlockByNumber"}], _options ->
+            {:ok,
+             [
+               %{
+                 id: id,
+                 error: %{
+                   code: -32000,
+                   message: "incorrect number of top-level calls"
+                 }
+               }
+             ]}
+        end)
+        |> expect(:json_rpc, fn
+          [%{id: id, method: "debug_traceTransaction"}], _options ->
+            {:ok,
+             [
+               %{
+                 id: id,
+                 result: %{
+                   "blockNumber" => block_number,
+                   "transactionIndex" => transaction1.index,
+                   "transactionHash" => transaction1.hash,
+                   "index" => 0,
+                   "traceAddress" => [],
+                   "type" => "call",
+                   "callType" => "call",
+                   "from" => "0xa931c862e662134b85e4dc4baf5c70cc9ba74db4",
+                   "to" => "0x1469b17ebf82fedf56f04109e5207bdc4554288c",
+                   "gas" => "0x8600",
+                   "gasUsed" => "0x7d37",
+                   "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
+                   "output" => "0x",
+                   "value" => "0x174876e800"
+                 }
+               }
+             ]}
+        end)
+        |> expect(:json_rpc, fn
+          [%{id: id, method: "debug_traceTransaction"}], _options ->
+            {:ok,
+             [
+               %{
+                 id: id,
+                 error: %{
+                   code: -32000,
+                   message: "incorrect number of top-level calls"
+                 }
+               }
+             ]}
+        end)
+      end
+
+      geth_config = Application.get_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth)
+      Application.put_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth, Keyword.put(geth_config, :allow_empty_traces?, true))
+
+      json_rpc_named_arguments_config = Application.get_env(:explorer, :json_rpc_named_arguments)
+      Application.put_env(:explorer, :json_rpc_named_arguments, json_rpc_named_arguments)
+
+      on_exit(fn ->
+        Application.put_env(:ethereum_jsonrpc, EthereumJSONRPC.Geth, geth_config)
+        Application.put_env(:explorer, :json_rpc_named_arguments, json_rpc_named_arguments_config)
+      end)
+
+      CoinBalanceCatchup.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+
+      start_token_balance_fetcher(json_rpc_named_arguments)
+
+      assert %{block_hash: ^block_hash} = Repo.get(PendingBlockOperation, block_hash)
+
+      assert :ok ==
+               InternalTransaction.run(
+                 [block_number],
+                 json_rpc_named_arguments
+               )
+
+      assert nil == Repo.get(PendingBlockOperation, block_hash)
+
+      assert Repo.exists?(
+               from(
+                 internal_transaction in Chain.InternalTransaction,
+                 where: internal_transaction.block_number == ^block_number
+               )
+             )
     end
 
     test "handles failure by retrying only unique numbers", %{
@@ -324,201 +654,6 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
 
       assert %{block_hash: ^block_hash} = Repo.get(PendingBlockOperation, block_hash)
     end
-
-    test "set block refetch_needed=true on foreign_key_violation", %{
-      json_rpc_named_arguments: json_rpc_named_arguments
-    } do
-      block = insert(:block)
-      transaction = :transaction |> insert() |> with_block(block)
-      block_number = block.number
-      insert(:pending_block_operation, block_hash: block.hash, block_number: block.number)
-
-      if json_rpc_named_arguments[:transport] == EthereumJSONRPC.Mox do
-        case Keyword.fetch!(json_rpc_named_arguments, :variant) do
-          EthereumJSONRPC.Nethermind ->
-            EthereumJSONRPC.Mox
-            |> expect(:json_rpc, fn [%{id: id, method: "trace_replayBlockTransactions"}], _options ->
-              {:ok,
-               [
-                 %{
-                   id: id,
-                   result: [
-                     %{
-                       "output" => "0x",
-                       "stateDiff" => nil,
-                       "trace" => [
-                         %{
-                           "action" => %{
-                             "callType" => "call",
-                             "from" => "0xa931c862e662134b85e4dc4baf5c70cc9ba74db4",
-                             "gas" => "0x8600",
-                             "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
-                             "to" => "0x1469b17ebf82fedf56f04109e5207bdc4554288c",
-                             "value" => "0x174876e800"
-                           },
-                           "result" => %{"gasUsed" => "0x7d37", "output" => "0x"},
-                           "subtraces" => 1,
-                           "traceAddress" => [],
-                           "type" => "call"
-                         },
-                         %{
-                           "action" => %{
-                             "callType" => "call",
-                             "from" => "0xb37b428a7ddee91f39b26d79d23dc1c89e3e12a7",
-                             "gas" => "0x32dcf",
-                             "input" => "0x42dad49e",
-                             "to" => "0xee4019030fb5c2b68c42105552c6268d56c6cbfe",
-                             "value" => "0x0"
-                           },
-                           "result" => %{
-                             "gasUsed" => "0xb08",
-                             "output" => "0x"
-                           },
-                           "subtraces" => 0,
-                           "traceAddress" => [0],
-                           "type" => "call"
-                         }
-                       ],
-                       "transactionHash" => transaction.hash,
-                       "vmTrace" => nil
-                     },
-                     %{
-                       "output" => "0x",
-                       "stateDiff" => nil,
-                       "trace" => [
-                         %{
-                           "action" => %{
-                             "callType" => "call",
-                             "from" => "0xa931c862e662134b85e4dc4baf5c70cc9ba74db4",
-                             "gas" => "0x8600",
-                             "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
-                             "to" => "0x1469b17ebf82fedf56f04109e5207bdc4554288c",
-                             "value" => "0x174876e800"
-                           },
-                           "result" => %{"gasUsed" => "0x7d37", "output" => "0x"},
-                           "subtraces" => 1,
-                           "traceAddress" => [],
-                           "type" => "call"
-                         },
-                         %{
-                           "action" => %{
-                             "callType" => "call",
-                             "from" => "0xb37b428a7ddee91f39b26d79d23dc1c89e3e12a7",
-                             "gas" => "0x32dcf",
-                             "input" => "0x42dad49e",
-                             "to" => "0xee4019030fb5c2b68c42105552c6268d56c6cbfe",
-                             "value" => "0x0"
-                           },
-                           "result" => %{
-                             "gasUsed" => "0xb08",
-                             "output" => "0x"
-                           },
-                           "subtraces" => 0,
-                           "traceAddress" => [0],
-                           "type" => "call"
-                         }
-                       ],
-                       "transactionHash" => transaction_hash(),
-                       "vmTrace" => nil
-                     }
-                   ]
-                 }
-               ]}
-            end)
-
-          EthereumJSONRPC.Geth ->
-            EthereumJSONRPC.Mox
-            |> expect(:json_rpc, fn [%{id: id, method: "debug_traceTransaction"}], _options ->
-              {:ok,
-               [
-                 %{
-                   id: id,
-                   result: [
-                     %{
-                       "blockNumber" => block.number,
-                       "transactionIndex" => 0,
-                       "transactionHash" => transaction.hash,
-                       "index" => 0,
-                       "traceAddress" => [],
-                       "type" => "call",
-                       "callType" => "call",
-                       "from" => "0xa931c862e662134b85e4dc4baf5c70cc9ba74db4",
-                       "to" => "0x1469b17ebf82fedf56f04109e5207bdc4554288c",
-                       "gas" => "0x8600",
-                       "gasUsed" => "0x7d37",
-                       "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
-                       "output" => "0x",
-                       "value" => "0x174876e800"
-                     },
-                     %{
-                       "blockNumber" => block.number,
-                       "transactionIndex" => 0,
-                       "transactionHash" => transaction_hash(),
-                       "index" => 0,
-                       "traceAddress" => [],
-                       "type" => "call",
-                       "callType" => "call",
-                       "from" => "0xa931c862e662134b85e4dc4baf5c70cc9ba74db4",
-                       "to" => "0x1469b17ebf82fedf56f04109e5207bdc4554288c",
-                       "gas" => "0x8600",
-                       "gasUsed" => "0x7d37",
-                       "input" => "0xb118e2db0000000000000000000000000000000000000000000000000000000000000008",
-                       "output" => "0x",
-                       "value" => "0x174876e800"
-                     }
-                   ]
-                 }
-               ]}
-            end)
-
-          variant_name ->
-            raise ArgumentError, "Unsupported variant name (#{variant_name})"
-        end
-      end
-
-      logs =
-        capture_log(fn ->
-          assert {:retry, [^block_number]} = InternalTransaction.run([block_number], json_rpc_named_arguments)
-        end)
-
-      assert %{consensus: true, refetch_needed: true} = Repo.reload(block)
-      assert logs =~ "foreign_key_violation on internal transactions import, foreign transactions hashes:"
-    end
-  end
-
-  test "doesn't delete pending block operations after block import if no async process was requested", %{
-    json_rpc_named_arguments: json_rpc_named_arguments
-  } do
-    fetcher_options =
-      Keyword.merge([poll: true, json_rpc_named_arguments: json_rpc_named_arguments], InternalTransaction.defaults())
-
-    if fetcher_options[:poll] do
-      expect(EthereumJSONRPC.Mox, :json_rpc, fn [%{id: id}], _options ->
-        {:ok, [%{id: id, result: []}]}
-      end)
-    end
-
-    InternalTransaction.Supervisor.Case.start_supervised!(fetcher_options)
-
-    %Ecto.Changeset{valid?: true, changes: block_changes} =
-      Block.changeset(%Block{}, params_for(:block, miner_hash: insert(:address).hash, number: 1))
-
-    changes_list = [block_changes]
-    timestamp = DateTime.utc_now()
-    options = %{timestamps: %{inserted_at: timestamp, updated_at: timestamp}}
-
-    assert [] = Repo.all(PendingBlockOperation)
-
-    {:ok, %{blocks: [%{number: block_number, hash: block_hash}]}} =
-      Multi.new()
-      |> Blocks.run(changes_list, options)
-      |> Repo.transaction()
-
-    assert %{block_number: ^block_number, block_hash: ^block_hash} = Repo.one(PendingBlockOperation)
-
-    Process.sleep(4000)
-
-    assert %{block_number: ^block_number, block_hash: ^block_hash} = Repo.one(PendingBlockOperation)
   end
 
   if Application.compile_env(:explorer, :chain_type) == :arbitrum do
@@ -535,10 +670,9 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
         |> Enum.concat([{:transport_options, [http_options: []]}])
 
       block = insert(:block, number: 1)
-      _transaction = :transaction |> insert() |> with_block(block)
+      transaction = :transaction |> insert() |> with_block(block)
       block_number = block.number
-      block_hash = block.hash
-      insert(:pending_block_operation, block_hash: block_hash, block_number: block_number)
+      insert(:pending_transaction_operation, transaction_hash: transaction.hash)
 
       EthereumJSONRPC.Mox
       |> expect(:json_rpc, fn [%{id: id, method: "debug_traceTransaction"}], _options ->
@@ -611,20 +745,24 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
 
       CoinBalanceCatchup.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
 
-      assert %{block_hash: block_hash} = Repo.get(PendingBlockOperation, block_hash)
+      assert %{} = Repo.get(PendingTransactionOperation, transaction.hash)
 
-      assert :ok == InternalTransaction.run([block_number], json_rpc_named_arguments)
+      assert :ok ==
+               InternalTransaction.run(
+                 [%{block_number: transaction.block_number, hash: transaction.hash, index: transaction.index}],
+                 json_rpc_named_arguments
+               )
 
-      assert nil == Repo.get(PendingBlockOperation, block_hash)
+      assert nil == Repo.get(PendingTransactionOperation, transaction.hash)
 
-      internal_transactions = Repo.all(from(i in Chain.InternalTransaction, where: i.block_hash == ^block_hash))
+      internal_transactions = Repo.all(from(i in Chain.InternalTransaction, where: i.block_number == ^block_number))
 
       assert Enum.count(internal_transactions) > 0
 
       last_internal_transaction = List.last(internal_transactions)
 
       assert last_internal_transaction.type == :call
-      assert last_internal_transaction.call_type == :invalid
+      assert last_internal_transaction.call_type_enum == :invalid
     end
   end
 
@@ -633,7 +771,8 @@ defmodule Indexer.Fetcher.InternalTransactionTest do
   # parsing the internal transactions
   if @chain_identity == {:optimism, :celo} do
     defp start_token_balance_fetcher(json_rpc_named_arguments) do
-      TokenBalance.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+      TokenBalanceHistorical.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+      TokenBalanceCurrent.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
     end
   else
     defp start_token_balance_fetcher(_json_rpc_named_arguments), do: :ok

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.Chain.TransactionHistoryChartController do
   use BlockScoutWeb, :controller
 
@@ -34,7 +35,7 @@ defmodule BlockScoutWeb.Chain.TransactionHistoryChartController do
 
   defp encode_transaction_history_data(transaction_history_data) do
     transaction_history_data
-    |> Jason.encode()
+    |> Utils.JSON.encode()
     |> case do
       {:ok, data} -> data
       _ -> []

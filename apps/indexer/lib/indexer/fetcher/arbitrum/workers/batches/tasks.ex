@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.Arbitrum.Workers.Batches.Tasks do
   @moduledoc """
     Manages the discovery and importation of new and historical batches of transactions for an Arbitrum rollup.
@@ -27,8 +28,6 @@ defmodule Indexer.Fetcher.Arbitrum.Workers.Batches.Tasks do
   alias Indexer.Fetcher.Arbitrum.Utils.Helper, as: ArbitrumHelper
   alias Indexer.Fetcher.Arbitrum.Utils.Rpc
   alias Indexer.Fetcher.Arbitrum.Workers.Batches.Discovery, as: BatchesDiscovery
-
-  require Logger
 
   @type new_batches_data_map :: %{
           :start_block => non_neg_integer()

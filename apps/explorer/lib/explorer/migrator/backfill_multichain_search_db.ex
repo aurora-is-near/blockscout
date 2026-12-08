@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.BackfillMultichainSearchDB do
   @moduledoc """
   Copies existing data from Blockscout instance to Multichain Search DB instance.
@@ -77,10 +78,10 @@ defmodule Explorer.Migrator.BackfillMultichainSearchDB do
             |> Repo.all(timeout: :infinity)
           end)
 
-        block_hashes = blocks |> Enum.map(& &1.hash)
+        block_numbers = Enum.map(blocks, & &1.number)
 
         internal_transactions_query =
-          from(internal_transaction in InternalTransaction, where: internal_transaction.block_hash in ^block_hashes)
+          from(internal_transaction in InternalTransaction, where: internal_transaction.block_number in ^block_numbers)
 
         internal_transactions_task =
           Task.async(fn ->
@@ -126,8 +127,13 @@ defmodule Explorer.Migrator.BackfillMultichainSearchDB do
                 # credo:disable-for-next-line Credo.Check.Refactor.Nesting
                 extract_address_from_result(result) ++ addresses_acc
               end)
-              |> Enum.uniq()
               |> Enum.reject(&is_nil/1)
+              # The same address may be preloaded by several of the concurrent queries above
+              # while the indexer keeps updating `addresses` (e.g. `fetched_coin_balance`), so
+              # the structs for one hash can differ. Dedupe by hash, keeping the snapshot with
+              # the most recently fetched coin balance.
+              |> Enum.sort_by(&(&1.fetched_coin_balance_block_number || -1), :desc)
+              |> Enum.uniq_by(& &1.hash)
 
             to_import = %{
               addresses: addresses,
@@ -137,8 +143,8 @@ defmodule Explorer.Migrator.BackfillMultichainSearchDB do
 
             # credo:disable-for-next-line Credo.Check.Refactor.Nesting
             case MultichainSearch.batch_import(to_import) do
-              {:ok, _} = result ->
-                result
+              {:ok, _} ->
+                Enum.count(addresses) + Enum.count(blocks) + Enum.count(transactions)
 
               {:error, _} ->
                 Logger.error(fn ->

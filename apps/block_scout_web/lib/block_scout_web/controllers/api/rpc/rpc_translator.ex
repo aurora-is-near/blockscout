@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.RPC.RPCTranslator do
   @moduledoc """
   Converts an RPC-style request into a controller action.
@@ -12,8 +13,6 @@ defmodule BlockScoutWeb.API.RPC.RPCTranslator do
       forward "/api", RPCTranslator, %{"block" => BlockController}
 
   """
-
-  require Logger
 
   import Plug.Conn
   import Phoenix.Controller, only: [put_view: 2]

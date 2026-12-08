@@ -1,20 +1,23 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.OptimismController do
   use BlockScoutWeb, :controller
+  use OpenApiSpex.ControllerSpecs
 
   require Logger
 
   import BlockScoutWeb.Chain,
     only: [
-      next_page_params: 3,
-      paging_options: 1,
-      split_list_by_page: 1
+      paginate_list: 3,
+      paging_options: 1
     ]
 
   import Explorer.Helper, only: [hash_to_binary: 1]
 
   alias BlockScoutWeb.API.V2.{ApiView, OptimismView}
+  alias BlockScoutWeb.Schemas.API.V2.ErrorResponses.NotFoundResponse
   alias Explorer.{Chain, PagingOptions}
   alias Explorer.Chain.Cache.ChainId
+  alias Explorer.Chain.Cache.Counters.Optimism.DepositsCount, as: DepositsCountCache
   alias Explorer.Chain.{Data, Hash, Token, Transaction}
 
   alias Explorer.Chain.Optimism.{
@@ -32,55 +35,45 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
 
   action_fallback(BlockScoutWeb.API.V2.FallbackController)
 
+  plug(OpenApiSpex.Plug.CastAndValidate, json_render_error_v2: true)
+
+  tags(["optimism"])
+
   @api_true [api?: true]
 
-  @doc """
-  Function to handle GET requests to `/api/v2/optimism/txn-batches` and
-  `/api/v2/optimism/txn-batches/:l2_block_range_start/:l2_block_range_end` endpoints.
-  """
-  @spec transaction_batches(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def transaction_batches(conn, params) do
-    {batches, next_page} =
-      params
-      |> paging_options()
-      |> Keyword.put(:api?, true)
-      |> Keyword.put(:l2_block_range_start, Map.get(params, "l2_block_range_start"))
-      |> Keyword.put(:l2_block_range_end, Map.get(params, "l2_block_range_end"))
-      |> TransactionBatch.list()
-      |> split_list_by_page()
-
-    next_page_params = next_page_params(next_page, batches, params)
-
-    conn
-    |> put_status(200)
-    |> render(:optimism_transaction_batches, %{
-      batches: batches,
-      next_page_params: next_page_params
-    })
-  end
-
-  @doc """
-  Function to handle GET requests to `/api/v2/optimism/txn-batches/count` endpoint.
-  """
-  @spec transaction_batches_count(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def transaction_batches_count(conn, _params) do
-    items_count(conn, TransactionBatch)
-  end
+  operation :batches,
+    summary: "List batches.",
+    description: "Retrieves a paginated list of batches.",
+    parameters:
+      base_params() ++
+        define_paging_params(["id"]),
+    responses: [
+      ok:
+        {"List of batches.", "application/json",
+         paginated_response(
+           items: Schemas.Optimism.Batch,
+           next_page_params_example: %{
+             "id" => 394_591
+           }
+         )},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
 
   @doc """
   Function to handle GET requests to `/api/v2/optimism/batches` endpoint.
   """
   @spec batches(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def batches(conn, params) do
-    {batches, next_page} =
+    options =
       params
       |> paging_options()
       |> Keyword.put(:api?, true)
       |> Keyword.put(:only_view_ready?, true)
-      |> FrameSequence.list()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, batches, params)
+    {batches, next_page_params} =
+      options
+      |> FrameSequence.list()
+      |> paginate_list(params, options[:paging_options])
 
     items =
       batches
@@ -121,6 +114,15 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     })
   end
 
+  operation :batches_count,
+    summary: "Number of batches in the list.",
+    description: "Retrieves a size of the batch list.",
+    parameters: base_params(),
+    responses: [
+      ok: {"Number of items in the batch list.", "application/json", %Schema{type: :integer, nullable: false}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/batches/count` endpoint.
   """
@@ -129,11 +131,38 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     items_count(conn, FrameSequence)
   end
 
+  operation :batch_by_celestia_blob,
+    summary: "Batch by celestia blob.",
+    description: "Retrieves batch detailed info by the given celestia blob metadata (height and commitment).",
+    parameters:
+      base_params() ++
+        [
+          %OpenApiSpex.Parameter{
+            name: :height,
+            in: :path,
+            schema: Schemas.General.IntegerString,
+            required: true,
+            description: "Celestia blob height in the path."
+          },
+          %OpenApiSpex.Parameter{
+            name: :commitment,
+            in: :path,
+            schema: Schemas.General.HexData,
+            required: true,
+            description: "Celestia blob commitment in the path."
+          }
+        ],
+    responses: [
+      ok: {"Batch detailed info.", "application/json", Schemas.Optimism.Batch.Detailed},
+      unprocessable_entity: JsonErrorResponse.response(),
+      not_found: NotFoundResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/batches/da/celestia/:height/:commitment` endpoint.
   """
   @spec batch_by_celestia_blob(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def batch_by_celestia_blob(conn, %{"height" => height, "commitment" => commitment}) do
+  def batch_by_celestia_blob(conn, %{height: height, commitment: commitment}) do
     {height, ""} = Integer.parse(height)
 
     commitment =
@@ -154,11 +183,30 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     end
   end
 
+  operation :batch_by_number,
+    summary: "Batch by its number.",
+    description: "Retrieves batch detailed info by the given number.",
+    parameters: [
+      %OpenApiSpex.Parameter{
+        name: :number,
+        in: :path,
+        schema: Schemas.General.IntegerString,
+        required: true,
+        description: "Batch number in the path."
+      }
+      | base_params()
+    ],
+    responses: [
+      ok: {"Batch detailed info.", "application/json", Schemas.Optimism.Batch.Detailed},
+      unprocessable_entity: JsonErrorResponse.response(),
+      not_found: NotFoundResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/batches/:number` endpoint.
   """
   @spec batch_by_number(Plug.Conn.t(), map()) :: Plug.Conn.t()
-  def batch_by_number(conn, %{"number" => number}) do
+  def batch_by_number(conn, %{number: number}) do
     {number, ""} = Integer.parse(number)
 
     batch = FrameSequence.batch_by_number(number, api?: true)
@@ -172,19 +220,38 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     end
   end
 
+  operation :output_roots,
+    summary: "List output roots.",
+    description: "Retrieves a paginated list of output roots.",
+    parameters:
+      base_params() ++
+        define_paging_params(["index"]),
+    responses: [
+      ok:
+        {"List of output roots.", "application/json",
+         paginated_response(
+           items: Schemas.Optimism.OutputRoot,
+           next_page_params_example: %{
+             "index" => 8829
+           }
+         )},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/output-roots` endpoint.
   """
   @spec output_roots(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def output_roots(conn, params) do
-    {roots, next_page} =
+    roots_options =
       params
       |> paging_options()
       |> Keyword.put(:api?, true)
-      |> OutputRoot.list()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, roots, params)
+    {roots, next_page_params} =
+      roots_options
+      |> OutputRoot.list()
+      |> paginate_list(params, roots_options[:paging_options])
 
     conn
     |> put_status(200)
@@ -194,6 +261,15 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     })
   end
 
+  operation :output_roots_count,
+    summary: "Number of output roots in the list.",
+    description: "Retrieves a size of the output roots list.",
+    parameters: base_params(),
+    responses: [
+      ok: {"Number of items in the output roots list.", "application/json", %Schema{type: :integer, nullable: false}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/output-roots/count` endpoint.
   """
@@ -202,19 +278,38 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     items_count(conn, OutputRoot)
   end
 
+  operation :games,
+    summary: "List games.",
+    description: "Retrieves a paginated list of games.",
+    parameters:
+      base_params() ++
+        define_paging_params(["index"]),
+    responses: [
+      ok:
+        {"List of games.", "application/json",
+         paginated_response(
+           items: Schemas.Optimism.Game,
+           next_page_params_example: %{
+             "index" => 12967
+           }
+         )},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/games` endpoint.
   """
   @spec games(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def games(conn, params) do
-    {games, next_page} =
+    games_options =
       params
       |> paging_options()
       |> Keyword.put(:api?, true)
-      |> DisputeGame.list()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, games, params)
+    {games, next_page_params} =
+      games_options
+      |> DisputeGame.list()
+      |> paginate_list(params, games_options[:paging_options])
 
     conn
     |> put_status(200)
@@ -223,6 +318,15 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
       next_page_params: next_page_params
     })
   end
+
+  operation :games_count,
+    summary: "Number of games in the list.",
+    description: "Retrieves a size of the games list.",
+    parameters: base_params(),
+    responses: [
+      ok: {"Number of items in the games list.", "application/json", %Schema{type: :integer, nullable: false}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
 
   @doc """
   Function to handle GET requests to `/api/v2/optimism/games/count` endpoint.
@@ -236,19 +340,39 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     |> render(:optimism_items_count, %{count: count})
   end
 
+  operation :deposits,
+    summary: "List deposits.",
+    description: "Retrieves a paginated list of deposits.",
+    parameters:
+      base_params() ++
+        define_paging_params(["l1_block_number", "transaction_hash"]),
+    responses: [
+      ok:
+        {"List of deposits.", "application/json",
+         paginated_response(
+           items: Schemas.Optimism.Deposit,
+           next_page_params_example: %{
+             "l1_block_number" => 23_937_283,
+             "transaction_hash" => "0x5dc155c382d95353c5876e735d675d284e3b29b1379e5859dc35cfd4a1dd5188"
+           }
+         )},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/deposits` endpoint.
   """
   @spec deposits(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def deposits(conn, params) do
-    {deposits, next_page} =
+    deposits_options =
       params
       |> paging_options()
       |> Keyword.put(:api?, true)
-      |> Deposit.list()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, deposits, params)
+    {deposits, next_page_params} =
+      deposits_options
+      |> Deposit.list()
+      |> paginate_list(params, deposits_options[:paging_options])
 
     conn
     |> put_status(200)
@@ -257,6 +381,17 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
       next_page_params: next_page_params
     })
   end
+
+  operation :main_page_deposits,
+    summary: "List deposits on the main page.",
+    description: "Retrieves a list of deposits for the main page.",
+    parameters: base_params(),
+    responses: [
+      ok:
+        {"List of deposits on the main page.", "application/json",
+         %Schema{type: :array, items: Schemas.Optimism.Deposit.MainPage, nullable: false}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
 
   @doc """
   Function to handle GET requests to `/api/v2/main-page/optimism-deposits` endpoint.
@@ -275,17 +410,32 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     |> render(:optimism_deposits, %{deposits: recent_deposits})
   end
 
+  operation :deposits_count,
+    summary: "Number of deposits in the list.",
+    description: "Retrieves a size of the deposits list.",
+    parameters: base_params(),
+    responses: [
+      ok: {"Number of items in the deposits list.", "application/json", %Schema{type: :integer, nullable: false}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/deposits/count` endpoint.
   """
   @spec deposits_count(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def deposits_count(conn, _params) do
-    count = Deposit.count(@api_true)
+    count =
+      case DepositsCountCache.fetch(@api_true) do
+        nil -> Chain.get_table_rows_total_count(Deposit, @api_true)
+        cached_count -> Decimal.to_integer(cached_count)
+      end
 
     conn
     |> put_status(200)
     |> render(:optimism_items_count, %{count: count})
   end
+
+  operation :interop_message, false
 
   @doc """
   Function to handle GET requests to `/api/v2/optimism/interop/messages/:unique_id` endpoint.
@@ -300,11 +450,7 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
          {nonce, ""} <- Integer.parse(nonce_string, 16),
          msg = InteropMessage.get_message(init_chain_id, nonce),
          false <- is_nil(msg) do
-      current_chain_id =
-        case ChainId.get_id() do
-          nil -> Application.get_env(:block_scout_web, :chain_id)
-          chain_id -> chain_id
-        end
+      current_chain_id = ChainId.get_id()
 
       relay_chain_id = msg.relay_chain_id
 
@@ -315,13 +461,7 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
           _ -> nil
         end
 
-      transfer_token =
-        if not is_nil(msg.transfer_token_address_hash) do
-          case Token.get_by_contract_address_hash(msg.transfer_token_address_hash, @api_true) do
-            nil -> %{contract_address_hash: msg.transfer_token_address_hash, symbol: nil, decimals: nil}
-            t -> %{contract_address_hash: t.contract_address_hash, symbol: t.symbol, decimals: t.decimals}
-          end
-        end
+      transfer_token = fetch_transfer_token(msg.transfer_token_address_hash)
 
       message =
         msg
@@ -343,6 +483,15 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     end
   end
 
+  defp fetch_transfer_token(nil), do: nil
+
+  defp fetch_transfer_token(transfer_token_address_hash) do
+    case Token.get_by_contract_address_hash(transfer_token_address_hash, @api_true) do
+      nil -> %{contract_address_hash: transfer_token_address_hash, symbol: nil, decimals: nil}
+      t -> %{contract_address_hash: t.contract_address_hash, symbol: t.symbol, decimals: t.decimals}
+    end
+  end
+
   # Calls `InteropMessage.interop_chain_id_to_instance_info` function and depending on the result
   # returns a map with the instance info.
   #
@@ -360,27 +509,26 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     end
   end
 
+  operation :interop_messages, false
+
   @doc """
     Function to handle GET requests to `/api/v2/optimism/interop/messages` endpoint.
   """
   @spec interop_messages(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def interop_messages(conn, params) do
-    current_chain_id =
-      case ChainId.get_id() do
-        nil -> Application.get_env(:block_scout_web, :chain_id)
-        chain_id -> chain_id
-      end
+    current_chain_id = ChainId.get_id()
 
-    {messages, next_page} =
+    interop_options =
       params
       |> interop_extract_message_filters()
       |> Keyword.merge(paging_options(params))
       |> Keyword.merge(@api_true)
       |> Keyword.merge(current_chain_id: current_chain_id)
-      |> InteropMessage.list()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, messages, Map.take(params, ["items_count"]))
+    {messages, next_page_params} =
+      interop_options
+      |> InteropMessage.list()
+      |> paginate_list(%{}, interop_options[:paging_options])
 
     messages_extended =
       messages
@@ -408,6 +556,8 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     })
   end
 
+  operation :interop_messages_count, false
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/interop/messages/count` endpoint.
   """
@@ -418,19 +568,38 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     |> render(:optimism_items_count, %{count: InteropMessage.count(@api_true)})
   end
 
+  operation :withdrawals,
+    summary: "List withdrawals.",
+    description: "Retrieves a paginated list of withdrawals.",
+    parameters:
+      base_params() ++
+        define_paging_params(["nonce"]),
+    responses: [
+      ok:
+        {"List of withdrawals.", "application/json",
+         paginated_response(
+           items: Schemas.Optimism.Withdrawal,
+           next_page_params_example: %{
+             "nonce" => "1766847064778384329583297500742918515827483896875618958121606201292650102"
+           }
+         )},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/withdrawals` endpoint.
   """
   @spec withdrawals(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def withdrawals(conn, params) do
-    {withdrawals, next_page} =
+    withdrawals_options =
       params
       |> paging_options()
       |> Keyword.put(:api?, true)
-      |> Withdrawal.list()
-      |> split_list_by_page()
 
-    next_page_params = next_page_params(next_page, withdrawals, params)
+    {withdrawals, next_page_params} =
+      withdrawals_options
+      |> Withdrawal.list()
+      |> paginate_list(params, withdrawals_options[:paging_options])
 
     conn
     |> put_status(200)
@@ -440,6 +609,15 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     })
   end
 
+  operation :withdrawals_count,
+    summary: "Number of withdrawals in the list.",
+    description: "Retrieves a size of the withdrawals list.",
+    parameters: base_params(),
+    responses: [
+      ok: {"Number of items in the withdrawals list.", "application/json", %Schema{type: :integer, nullable: false}},
+      unprocessable_entity: JsonErrorResponse.response()
+    ]
+
   @doc """
   Function to handle GET requests to `/api/v2/optimism/withdrawals/count` endpoint.
   """
@@ -447,6 +625,8 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
   def withdrawals_count(conn, _params) do
     items_count(conn, Withdrawal)
   end
+
+  operation :interop_public_key, false
 
   @doc """
   Function to handle GET requests to `/api/v2/optimism/interop/public-key` endpoint.
@@ -470,6 +650,8 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
         |> render(:message, %{message: "private key is invalid or undefined"})
     end
   end
+
+  operation :interop_import, false
 
   @doc """
   Function to handle POST request to `/api/v2/import/optimism/interop/` endpoint.
@@ -860,7 +1042,7 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
 
       with {:ok, %{body: response_body, status: 200}} <-
              Tesla.get(client, url, opts: [adapter: [timeout: recv_timeout, transport_opts: [timeout: timeout]]]),
-           {:ok, %{"public_key" => "0x" <> key}} <- Jason.decode(response_body),
+           {:ok, %{"public_key" => "0x" <> key}} <- Utils.JSON.decode(response_body),
            {:ok, key_binary} <- Base.decode16(key, case: :mixed),
            true <- byte_size(key_binary) > 0 do
         ConCache.put(InteropMessage.interop_instance_api_url_to_public_key_cache(), instance_api_url, key_binary)

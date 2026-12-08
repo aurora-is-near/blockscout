@@ -1,11 +1,10 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Transform.Scroll.L1FeeParams do
   @moduledoc """
     Helper functions for transforming data for Scroll L1 fee parameters
     in realtime block fetcher.
   """
   use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
-
-  require Logger
 
   @doc """
     Takes logs from the realtime fetcher, filters them
@@ -24,6 +23,8 @@ defmodule Indexer.Transform.Scroll.L1FeeParams do
   def parse(logs)
 
   if @chain_type == :scroll do
+    require Logger
+
     def parse(logs) do
       prev_metadata = Logger.metadata()
       Logger.metadata(fetcher: :scroll_l1_fee_params_realtime)

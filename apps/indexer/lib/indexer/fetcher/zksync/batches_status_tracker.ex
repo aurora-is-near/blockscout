@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Indexer.Fetcher.ZkSync.BatchesStatusTracker do
   @moduledoc """
     Updates batches statuses and imports historical batches to the `zksync_transaction_batches` table.
@@ -43,8 +44,6 @@ defmodule Indexer.Fetcher.ZkSync.BatchesStatusTracker do
 
   use GenServer
   use Indexer.Fetcher
-
-  require Logger
 
   # alias Explorer.Chain.Events.Publisher
   # TODO: publish event when new committed batches appear

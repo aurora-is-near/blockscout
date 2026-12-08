@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.Plug.GraphQLSchemaIntrospection do
   @moduledoc """
   A plug that handles GraphQL introspection queries by returning a pre-computed
@@ -13,7 +14,7 @@ defmodule BlockScoutWeb.Plug.GraphQLSchemaIntrospection do
   @introspection_json BlockScoutWeb.GraphQL.Schema
                       |> Schema.introspect()
                       |> (case do
-                            {:ok, data} -> Jason.encode!(data)
+                            {:ok, data} -> Utils.JSON.encode!(data)
                             {:error, _} -> raise "Failed to introspect schema"
                           end)
 

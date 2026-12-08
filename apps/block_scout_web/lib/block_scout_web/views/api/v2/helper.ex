@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule BlockScoutWeb.API.V2.Helper do
   @moduledoc """
     API V2 helper
@@ -5,7 +6,7 @@ defmodule BlockScoutWeb.API.V2.Helper do
   use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
 
   alias Ecto.Association.NotLoaded
-  alias Explorer.Chain.{Address, Address.Reputation, SmartContract}
+  alias Explorer.Chain.{Address, Address.Reputation}
   alias Explorer.Chain.SmartContract.Proxy
   alias Explorer.Chain.Transaction.History.TransactionStats
 
@@ -24,6 +25,20 @@ defmodule BlockScoutWeb.API.V2.Helper do
       personal_tags: private_tags,
       watchlist_names: watchlist_names
     } = get_address_tags(address_hash, current_user(conn), api?: true)
+
+    Map.merge(address_with_info(address, address_hash), %{
+      "private_tags" => private_tags,
+      "watchlist_names" => watchlist_names,
+      "public_tags" => public_tags
+    })
+  end
+
+  def address_with_info(_conn, address, address_hash, true, {:address_tags, address_tags}) do
+    %{
+      common_tags: public_tags,
+      personal_tags: private_tags,
+      watchlist_names: watchlist_names
+    } = Map.get(address_tags, address_hash, %{common_tags: [], personal_tags: [], watchlist_names: []})
 
     Map.merge(address_with_info(address, address_hash), %{
       "private_tags" => private_tags,
@@ -143,7 +158,9 @@ defmodule BlockScoutWeb.API.V2.Helper do
       end
   end
 
-  # We treat contracts with minimal proxy or similar standards as verified if all their implementations are verified
+  # We treat contracts with minimal proxy or similar standards as verified if all their implementations are verified.
+  # Only proxy types whose resolvers match the whole executable bytecode are listed here: `:minimal_proxy` is
+  # detected by a partial bytecode match, so the rest of its code is unknown and it can't be considered verified.
   defp verified_as_proxy?(%{proxy_type: proxy_type, names: names})
        when proxy_type in [:eip1167, :eip7702, :clone_with_immutable_arguments, :erc7760] do
     !Enum.empty?(names) && Enum.all?(names)
@@ -155,7 +172,7 @@ defmodule BlockScoutWeb.API.V2.Helper do
     case Enum.find(address_names, &(&1.primary == true)) do
       nil ->
         # take last created address name, if there is no `primary` one.
-        %Address.Name{name: name} = Enum.max_by(address_names, & &1.id)
+        %Address.Name{name: name} = Enum.max_by(address_names, & &1.inserted_at)
         name
 
       %Address.Name{name: name} ->
@@ -187,11 +204,10 @@ defmodule BlockScoutWeb.API.V2.Helper do
     - `false` if the smart contract is `NotLoaded`.
     - `true` if the smart contract is present and does not have metadata from a verified bytecode twin.
   """
-  @spec smart_contract_verified?(Address.t()) :: boolean()
-  def smart_contract_verified?(%Address{smart_contract: nil}), do: false
-  def smart_contract_verified?(%Address{smart_contract: %{metadata_from_verified_bytecode_twin: true}}), do: false
-  def smart_contract_verified?(%Address{smart_contract: %NotLoaded{}}), do: nil
-  def smart_contract_verified?(%Address{smart_contract: %SmartContract{}}), do: true
+  @spec smart_contract_verified?(Address.t()) :: boolean() | nil
+  def smart_contract_verified?(%Address{verified: verified}) when is_boolean(verified), do: verified
+  def smart_contract_verified?(%Address{verified: nil}), do: nil
+  def smart_contract_verified?(_), do: false
 
   def market_cap(:standard, %{
         available_supply: available_supply,

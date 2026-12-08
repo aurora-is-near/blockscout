@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Migrator.CeloAggregatedElectionRewards do
   @moduledoc """
   Backfills the `celo_aggregated_election_rewards` table with aggregated
@@ -87,6 +88,8 @@ defmodule Explorer.Migrator.CeloAggregatedElectionRewards do
         params: aggregates
       }
     })
+
+    Enum.count(aggregates)
   end
 
   @impl FillingMigration

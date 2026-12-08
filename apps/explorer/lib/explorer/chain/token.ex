@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Token.Schema do
   @moduledoc false
   use Utils.CompileTimeEnvHelper, bridged_tokens_enabled: [:explorer, [Explorer.Chain.BridgedToken, :enabled]]
@@ -34,7 +35,12 @@ defmodule Explorer.Chain.Token.Schema do
         field(:icon_url, :string)
         field(:is_verified_via_admin_panel, :boolean)
         field(:volume_24h, FiatValue)
+        field(:circulating_supply, :decimal)
         field(:transfer_count, :integer)
+        field(:counters_updated_at, :integer)
+        field(:ui_multiplier, :decimal)
+        field(:new_ui_multiplier, :decimal)
+        field(:ui_multiplier_effective_at, :utc_datetime_usec)
 
         belongs_to(
           :contract_address,
@@ -69,6 +75,8 @@ defmodule Explorer.Chain.Token do
   * ERC-1155
   * ERC-404
   * ZRC-2 (for Zilliqa chain type)
+  * ERC-7984
+  * ERC-8056
 
   ## Token Specifications
 
@@ -78,6 +86,8 @@ defmodule Explorer.Chain.Token do
   * [ERC-1155](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-1155.md)
   * [ERC-404](https://github.com/Pandora-Labs-Org/erc404)
   * [ZRC-2](https://github.com/Zilliqa/ZRC/blob/main/zrcs/zrc-2.md)
+  * [ERC-7984](https://github.com/ethereum/ERCs/blob/39197cde3e32d8fc7fde74c7d0ce5e67ad4de409/ERCS/erc-7984.md)
+  * [ERC-8056](https://eips.ethereum.org/EIPS/eip-8056)
   """
 
   use Explorer.Schema
@@ -89,14 +99,12 @@ defmodule Explorer.Chain.Token do
   alias Ecto.{Changeset, Multi}
   alias Explorer.{Chain, SortingHelper}
   alias Explorer.Chain.{Address, BridgedToken, Hash, Search, Token}
-  alias Explorer.Chain.Cache.BlockNumber
+  alias Explorer.Chain.Cache.{BackgroundMigrations, BlockNumber}
+  alias Explorer.Chain.Cache.Counters.TokenCounters
   alias Explorer.Chain.Import.Runner
   alias Explorer.Helper, as: ExplorerHelper
   alias Explorer.Repo
   alias Explorer.SmartContract.Helper
-
-  # milliseconds
-  @timeout 60_000
 
   @default_sorting [
     desc_nulls_last: :circulating_market_cap,
@@ -106,16 +114,7 @@ defmodule Explorer.Chain.Token do
     asc: :contract_address_hash
   ]
 
-  @derive {Poison.Encoder,
-           except: [
-             :__meta__,
-             :contract_address,
-             :inserted_at,
-             :updated_at,
-             :metadata_updated_at
-           ]}
-
-  @derive {Jason.Encoder,
+  @derive {JSON.Encoder,
            except: [
              :__meta__,
              :contract_address,
@@ -140,11 +139,18 @@ defmodule Explorer.Chain.Token do
   * `circulating_market_cap` - The circulating market cap of a token in a configured currency (USD by default).
   * `icon_url` - URL of the token's icon.
   * `is_verified_via_admin_panel` - is token verified via admin panel.
+  * `ui_multiplier` - ERC-8056 multiplier currently in effect, with 18 decimals
+    of precision. `nil` for tokens that do not implement ERC-8056.
+  * `new_ui_multiplier` - ERC-8056 multiplier scheduled to replace
+    `ui_multiplier` at `ui_multiplier_effective_at`.
+  * `ui_multiplier_effective_at` - moment `new_ui_multiplier` takes effect. Use
+    `effective_ui_multiplier/2` instead of reading `ui_multiplier` directly, as
+    the switch happens with no on-chain event to index.
   """
   Explorer.Chain.Token.Schema.generate()
 
   @required_attrs ~w(contract_address_hash type)a
-  @optional_attrs ~w(cataloged decimals name symbol total_supply skip_metadata total_supply_updated_at_block metadata_updated_at updated_at fiat_value circulating_market_cap icon_url is_verified_via_admin_panel volume_24h)a
+  @optional_attrs ~w(cataloged decimals name symbol total_supply skip_metadata total_supply_updated_at_block metadata_updated_at updated_at fiat_value circulating_market_cap circulating_supply icon_url is_verified_via_admin_panel volume_24h ui_multiplier new_ui_multiplier ui_multiplier_effective_at)a
 
   @doc """
     Returns the **ordered** list of allowed NFT type labels.
@@ -156,6 +162,28 @@ defmodule Explorer.Chain.Token do
       "ERC-1155",
       "ERC-404"
     ]
+
+  @doc """
+  Returns the [ERC-8056](https://eips.ethereum.org/EIPS/eip-8056) multiplier the
+  amounts of the token have to be displayed with at `at` (now by default), or
+  `nil` for tokens that do not implement ERC-8056.
+  """
+  @spec effective_ui_multiplier(t(), DateTime.t()) :: Decimal.t() | nil
+  def effective_ui_multiplier(token, at \\ DateTime.utc_now())
+
+  def effective_ui_multiplier(%__MODULE__{ui_multiplier: nil}, _at), do: nil
+
+  def effective_ui_multiplier(%__MODULE__{new_ui_multiplier: nil} = token, _at), do: token.ui_multiplier
+
+  def effective_ui_multiplier(%__MODULE__{ui_multiplier_effective_at: nil} = token, _at), do: token.ui_multiplier
+
+  def effective_ui_multiplier(%__MODULE__{} = token, at) do
+    if Timex.before?(at, token.ui_multiplier_effective_at) do
+      token.ui_multiplier
+    else
+      token.new_ui_multiplier
+    end
+  end
 
   @doc false
   def changeset(%Token{} = token, params \\ %{}) do
@@ -213,7 +241,7 @@ defmodule Explorer.Chain.Token do
   """
   @spec stream_cataloged_tokens(
           initial :: accumulator,
-          reducer :: (entry :: Token.t(), accumulator -> accumulator),
+          reducer :: (entry :: __MODULE__.t(), accumulator -> accumulator),
           some_time_ago_updated :: integer(),
           limited? :: boolean()
         ) :: {:ok, accumulator}
@@ -221,9 +249,30 @@ defmodule Explorer.Chain.Token do
   def stream_cataloged_tokens(initial, reducer, some_time_ago_updated \\ 2880, limited? \\ false)
       when is_function(reducer, 2) do
     some_time_ago_updated
-    |> Token.cataloged_tokens()
+    |> cataloged_tokens()
     |> Chain.add_fetcher_limit(limited?)
     |> order_by(asc_nulls_first: :metadata_updated_at)
+    |> Repo.stream_reduce(initial, reducer)
+  end
+
+  @doc """
+  Streams cataloged tokens with their current counter values (holders and
+  transfers counts) for the periodic counters export. Tokens whose counters
+  were never consolidated (`counters_updated_at IS NULL`) are skipped rather
+  than exported as zeros.
+  """
+  @spec stream_cataloged_tokens_for_counters(
+          initial :: accumulator,
+          reducer :: (entry :: __MODULE__.t(), accumulator -> accumulator),
+          limited? :: boolean()
+        ) :: {:ok, accumulator}
+        when accumulator: term()
+  def stream_cataloged_tokens_for_counters(initial, reducer, limited? \\ false) when is_function(reducer, 2) do
+    __MODULE__
+    |> where([token], token.cataloged == true and not is_nil(token.counters_updated_at))
+    |> select([token], struct(token, [:contract_address_hash, :holder_count, :transfer_count]))
+    |> Chain.add_fetcher_limit(limited?)
+    |> order_by(asc: :contract_address_hash)
     |> Repo.stream_reduce(initial, reducer)
   end
 
@@ -233,9 +282,10 @@ defmodule Explorer.Chain.Token do
   As part of updating token, an additional record is inserted for
   naming the address for reference if a name is provided for a token.
   """
-  @spec update(Token.t(), map(), boolean(), :base | :metadata_update) :: {:ok, Token.t()} | {:error, Ecto.Changeset.t()}
+  @spec update(__MODULE__.t(), map(), boolean(), :base | :metadata_update) ::
+          {:ok, __MODULE__.t()} | {:error, Ecto.Changeset.t()}
   def update(
-        %Token{contract_address_hash: address_hash} = token,
+        %__MODULE__{contract_address_hash: address_hash} = token,
         params \\ %{},
         info_from_admin_panel? \\ false,
         operation_type \\ :base
@@ -251,7 +301,7 @@ defmodule Explorer.Chain.Token do
 
     token_changeset =
       token
-      |> Token.changeset(
+      |> __MODULE__.changeset(
         filtered_params
         |> Map.put(:updated_at, DateTime.utc_now())
       )
@@ -318,23 +368,46 @@ defmodule Explorer.Chain.Token do
           symbol: fragment("COALESCE(EXCLUDED.symbol, ?)", token.symbol),
           total_supply: fragment("COALESCE(EXCLUDED.total_supply, ?)", token.total_supply),
           decimals: fragment("COALESCE(EXCLUDED.decimals, ?)", token.decimals),
+          ui_multiplier: fragment("COALESCE(EXCLUDED.ui_multiplier, ?)", token.ui_multiplier),
+          new_ui_multiplier: fragment("COALESCE(EXCLUDED.new_ui_multiplier, ?)", token.new_ui_multiplier),
+          ui_multiplier_effective_at:
+            fragment("COALESCE(EXCLUDED.ui_multiplier_effective_at, ?)", token.ui_multiplier_effective_at),
           updated_at: fragment("GREATEST(?, EXCLUDED.updated_at)", token.updated_at),
           metadata_updated_at: fragment("GREATEST(?, EXCLUDED.metadata_updated_at)", token.metadata_updated_at)
         ]
       ],
       where:
         fragment(
-          "(EXCLUDED.name, EXCLUDED.symbol, EXCLUDED.total_supply, EXCLUDED.decimals) IS DISTINCT FROM (?, ?, ?, ?)",
+          "(EXCLUDED.name, EXCLUDED.symbol, EXCLUDED.total_supply, EXCLUDED.decimals, EXCLUDED.ui_multiplier, EXCLUDED.new_ui_multiplier, EXCLUDED.ui_multiplier_effective_at) IS DISTINCT FROM (?, ?, ?, ?, ?, ?, ?)",
           token.name,
           token.symbol,
           token.total_supply,
-          token.decimals
+          token.decimals,
+          token.ui_multiplier,
+          token.new_ui_multiplier,
+          token.ui_multiplier_effective_at
         )
     )
   end
 
   def tokens_by_contract_address_hashes(contract_address_hashes) do
     from(token in __MODULE__, where: token.contract_address_hash in ^contract_address_hashes)
+  end
+
+  @doc """
+  Locks the tokens with the given contract address hashes in the Token ShareLocks order (see docs: sharelocks.md).
+  Statements updating tokens take their locks with this query, as a subquery or in advance, so that the order is
+  the same everywhere.
+  """
+  @spec lock_query([Hash.Address.t() | binary()]) :: Ecto.Query.t()
+  def lock_query(contract_address_hashes) do
+    from(
+      token in __MODULE__,
+      where: token.contract_address_hash in ^contract_address_hashes,
+      select: token.contract_address_hash,
+      order_by: token.contract_address_hash,
+      lock: "FOR NO KEY UPDATE"
+    )
   end
 
   def base_token_query(type, sorting) do
@@ -354,7 +427,7 @@ defmodule Explorer.Chain.Token do
           | {:token_type, [String.t()]}
           | {:necessity_by_association, map()}
           | Chain.show_scam_tokens?()
-        ]) :: [Token.t()]
+        ]) :: [__MODULE__.t()]
   def list_top(filter, options \\ []) do
     paging_options = Keyword.get(options, :paging_options, Chain.default_paging_options())
     token_type = Keyword.get(options, :token_type, nil)
@@ -374,17 +447,62 @@ defmodule Explorer.Chain.Token do
       |> SortingHelper.page_with_sorting(paging_options, sorting, @default_sorting)
 
     filtered_query =
-      case filter && filter !== "" && Search.prepare_search_term(filter) do
-        {:some, filter_term} ->
-          sorted_paginated_query
-          |> where(fragment("to_tsvector('english', symbol || ' ' || name) @@ to_tsquery(?)", ^filter_term))
+      case filter && Chain.string_to_address_hash(filter) do
+        {:ok, address_hash} ->
+          from(t in sorted_paginated_query, where: t.contract_address_hash == ^address_hash)
 
         _ ->
-          sorted_paginated_query
+          case filter && filter !== "" && Search.prepare_search_term(filter) do
+            {:some, filter_term} -> apply_fts_filter(sorted_paginated_query, filter_term)
+            _ -> sorted_paginated_query
+          end
       end
 
     filtered_query
     |> Chain.select_repo(options).all()
+  end
+
+  @doc """
+  Applies full-text search filtering to a token query.
+
+  This function handles tokens with and without symbols differently:
+  - For tokens with a symbol, it searches across both symbol and name.
+  - For tokens without a symbol (e.g., ERC-1155), it searches only the name field.
+
+  ## Parameters
+  - `query`: The Ecto query to filter.
+  - `filter_term`: The prepared search term (from Search.prepare_search_term/1).
+
+  ## Returns
+  - An Ecto query with FTS filtering applied.
+  """
+  @spec apply_fts_filter(Ecto.Query.t(), String.t()) :: Ecto.Query.t()
+  def apply_fts_filter(query, filter_term) do
+    if BackgroundMigrations.get_heavy_indexes_create_tokens_name_partial_fts_index_finished() do
+      query
+      |> where(
+        [token],
+        (not is_nil(token.symbol) and
+           fragment(
+             "to_tsvector('english', ? || ' ' || ?) @@ to_tsquery(?)",
+             token.symbol,
+             token.name,
+             ^filter_term
+           )) or
+          (is_nil(token.symbol) and
+             fragment(
+               "to_tsvector('english', ?) @@ to_tsquery(?)",
+               token.name,
+               ^filter_term
+             ))
+      )
+    else
+      query
+      |> where(
+        [token],
+        fragment("to_tsvector('english', ? || ' ' || ?) @@ to_tsquery(?)", token.symbol, token.name, ^filter_term)
+      )
+    end
   end
 
   defp apply_filter(query, empty_type) when empty_type in [nil, []], do: query
@@ -406,7 +524,7 @@ defmodule Explorer.Chain.Token do
     Gets tokens with given contract address hashes.
   """
   @spec get_by_contract_address_hashes([Hash.Address.t()], [Chain.api?() | Chain.necessity_by_association_option()]) ::
-          [Token.t()]
+          [__MODULE__.t()]
   def get_by_contract_address_hashes(hashes, options) do
     necessity_by_association = Keyword.get(options, :necessity_by_association, %{})
 
@@ -429,49 +547,6 @@ defmodule Explorer.Chain.Token do
       |> select([token], token.contract_address_hash)
 
     (last_address_hash && where(query, [token], token.contract_address_hash > ^last_address_hash)) || query
-  end
-
-  @doc """
-    Updates token_holder_count for a given contract_address_hash.
-    It used by Explorer.Chain.Cache.Counters.TokenHoldersCount module.
-  """
-  @spec update_token_holder_count(Hash.Address.t(), integer()) :: {non_neg_integer(), nil}
-  def update_token_holder_count(contract_address_hash, holders_count) when not is_nil(holders_count) do
-    now = DateTime.utc_now()
-
-    Repo.update_all(
-      from(t in __MODULE__,
-        where: t.contract_address_hash == ^contract_address_hash,
-        update: [set: [holder_count: ^holders_count, updated_at: ^now]]
-      ),
-      [],
-      timeout: @timeout
-    )
-  end
-
-  @doc """
-    Updates `transfer_count` field for a given `contract_address_hash`.
-    Used by the `Explorer.Chain.Cache.Counters.TokenTransfersCount` module.
-
-    ## Parameters
-    - `contract_address_hash`: The address of the token contract.
-    - `transfer_count`: The updated counter value.
-
-    ## Returns
-    - `{updated_count, nil}` tuple where `updated_count` is the number of updated rows in the db table.
-  """
-  @spec update_token_transfer_count(Hash.Address.t(), non_neg_integer()) :: {non_neg_integer(), nil}
-  def update_token_transfer_count(contract_address_hash, transfer_count) when not is_nil(transfer_count) do
-    now = DateTime.utc_now()
-
-    Repo.update_all(
-      from(t in __MODULE__,
-        where: t.contract_address_hash == ^contract_address_hash,
-        update: [set: [transfer_count: ^transfer_count, updated_at: ^now]]
-      ),
-      [],
-      timeout: @timeout
-    )
   end
 
   @doc """
@@ -534,5 +609,112 @@ defmodule Explorer.Chain.Token do
       "ZRC-2" -> true
       _ -> false
     end
+  end
+
+  @doc """
+  Fetches the token counters (transfers count and holders count) for a given
+  token.
+
+  The transfers count is served from the incremental counter cache
+  (`Explorer.Chain.Cache.Counters.TokenCounters`) falling back to the
+  `transfer_count` column; the holders count comes straight from the
+  `holder_count` column, which is maintained live by the import-time deltas.
+  No aggregates run in the calling process — a token whose counters were never
+  calculated reports zeros and is marked for consolidation.
+
+  ## Parameters
+  - `token`: The token to fetch the counters for
+
+  ## Returns
+  - A tuple `{transfers_count, holders_count}` of non-negative integers
+  """
+  @spec fetch_token_counters(t()) :: {non_neg_integer(), non_neg_integer()}
+  def fetch_token_counters(%__MODULE__{} = token) do
+    transfers_count = TokenCounters.fetch(token)
+    holders_count = token.holder_count || 0
+
+    if is_nil(token.counters_updated_at) or is_nil(token.holder_count) do
+      TokenCounters.mark_dirty_at_max_block(token.contract_address_hash)
+    end
+
+    {transfers_count, holders_count}
+  end
+
+  @doc """
+  Checks if a `t:Explorer.Chain.Token.t/0` with the given `hash` exists.
+
+  Returns `:ok` if found
+
+      iex> address = insert(:address)
+      iex> insert(:token, contract_address: address)
+      iex> Explorer.Chain.Token.check_token_exists(address.hash)
+      :ok
+
+  Returns `:not_found` if not found
+
+      iex> {:ok, hash} = Explorer.Chain.string_to_address_hash("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed")
+      iex> Explorer.Chain.Token.check_token_exists(hash)
+      :not_found
+  """
+  @spec check_token_exists(Hash.Address.t()) :: :ok | :not_found
+  def check_token_exists(hash) do
+    hash
+    |> token_exists?()
+    |> Chain.boolean_to_check_result()
+  end
+
+  # Checks if a `t:Explorer.Chain.Token.t/0` with the given `hash` exists.
+
+  # Returns `true` if found
+
+  #     iex> address = insert(:address)
+  #     iex> insert(:token, contract_address: address)
+  #     iex> Explorer.Chain.token_exists?(address.hash)
+  #     true
+
+  # Returns `false` if not found
+
+  #     iex> {:ok, hash} = Explorer.Chain.string_to_address_hash("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed")
+  #     iex> Explorer.Chain.token_exists?(hash)
+  #     false
+  @spec token_exists?(Hash.Address.t()) :: boolean()
+  defp token_exists?(hash) do
+    query =
+      from(
+        token in Token,
+        where: token.contract_address_hash == ^hash
+      )
+
+    Repo.exists?(query)
+  end
+
+  @doc """
+  Gets the token type for a given contract address hash.
+  """
+  @spec get_token_type(Hash.Address.t()) :: String.t() | nil
+  def get_token_type(hash) do
+    query =
+      from(
+        token in __MODULE__,
+        where: token.contract_address_hash == ^hash,
+        select: token.type
+      )
+
+    Repo.one(query)
+  end
+
+  @doc """
+  Gets the token types for a list of contract address hashes.
+  """
+  @spec get_token_types([Hash.Address.t()]) :: [{Hash.Address.t(), String.t()}]
+  def get_token_types(hashes) do
+    query =
+      from(
+        token in __MODULE__,
+        where: token.contract_address_hash in ^hashes,
+        select: {token.contract_address_hash, token.type}
+      )
+
+    Repo.all(query)
   end
 end

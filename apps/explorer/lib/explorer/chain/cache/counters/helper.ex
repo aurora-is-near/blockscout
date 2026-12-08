@@ -1,9 +1,11 @@
+# SPDX-License-Identifier: LicenseRef-Blockscout
 defmodule Explorer.Chain.Cache.Counters.Helper do
   @moduledoc """
     A helper for caching modules
   """
 
   alias Explorer.Chain
+  alias Explorer.Chain.Block
   alias Explorer.Chain.Cache.Counters.LastFetchedCounter
 
   @block_number_threshold_1 10_000
@@ -32,6 +34,14 @@ defmodule Explorer.Chain.Cache.Counters.Helper do
 
     DateTime.to_unix(utc_now, :millisecond)
   end
+
+  @doc """
+  Normalizes a gas amount (`nil`, `Decimal` or integer) to an integer.
+  """
+  @spec gas_to_integer(Decimal.t() | non_neg_integer() | nil) :: non_neg_integer()
+  def gas_to_integer(nil), do: 0
+  def gas_to_integer(%Decimal{} = gas), do: Decimal.to_integer(gas)
+  def gas_to_integer(gas) when is_integer(gas), do: gas
 
   @doc """
     Fetches a value from the ETS cache.
@@ -84,15 +94,17 @@ defmodule Explorer.Chain.Cache.Counters.Helper do
 
   ## Parameters
     - cache_name: The name of the cache table to be created.
+    - extra_opts: Additional `:ets.new/2` options appended to the default ones
+      (e.g. `[write_concurrency: true]`).
 
   ## Returns
     - The table identifier if the table is created.
     - `nil` if the table already exists.
   """
-  @spec create_cache_table(atom()) :: any()
-  def create_cache_table(cache_name) do
+  @spec create_cache_table(atom(), list()) :: any()
+  def create_cache_table(cache_name, extra_opts \\ []) do
     if :ets.whereis(cache_name) == :undefined do
-      :ets.new(cache_name, @ets_opts)
+      :ets.new(cache_name, @ets_opts ++ extra_opts)
     end
   end
 
@@ -177,7 +189,7 @@ defmodule Explorer.Chain.Cache.Counters.Helper do
   @spec ttl(atom, String.t()) :: non_neg_integer()
   def ttl(module, management_variable) do
     min_blockchain_block_number = Application.get_env(:indexer, :first_block)
-    max_block_number = Chain.fetch_max_block_number()
+    max_block_number = Block.fetch_max_block_number()
     blocks_amount = max_block_number - min_blockchain_block_number
     global_ttl_from_var = Application.get_env(:explorer, module)[:global_ttl]
 
@@ -260,6 +272,23 @@ defmodule Explorer.Chain.Cache.Counters.Helper do
   @spec estimated_pending_block_operations_count() :: non_neg_integer()
   def estimated_pending_block_operations_count do
     count = estimated_count_from("pending_block_operations")
+
+    if is_nil(count), do: 0, else: max(count, 0)
+  end
+
+  @doc """
+  Returns the estimated count of pending transaction operations.
+
+  This function retrieves the estimated count from the "pending_transaction_operations" cache.
+  If the count is `nil`, it returns `0`. Otherwise, it ensures the count is non-negative
+  by returning the maximum of the count and `0`.
+
+  ## Returns
+    - `integer`: The estimated count of pending transaction operations, or `0` if the count is `nil`.
+  """
+  @spec estimated_pending_transaction_operations_count() :: non_neg_integer()
+  def estimated_pending_transaction_operations_count do
+    count = estimated_count_from("pending_transaction_operations")
 
     if is_nil(count), do: 0, else: max(count, 0)
   end

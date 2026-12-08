@@ -1,6 +1,6 @@
 # Heavy Database Index Operations
 
-This document describes the framework for managing heavy database index operations in Blockscout, particularly focusing on creating and dropping indexes on large tables.
+This document describes the framework for managing heavy database index operations in Blockscout, particularly focusing on creating, dropping and rebuilding indexes on large tables, and vacuuming those tables.
 
 ## Overview
 
@@ -8,10 +8,13 @@ The modules under `Explorer.Migrator.HeavyDbIndexOperation` provide a standardiz
 
 ## Operation Types
 
-The framework supports two types of operations (`@operation_type`):
+The framework supports five types of operations (`@operation_type`):
 
 - `:create` - Creates a new index on a table
 - `:drop` - Removes an existing index from a table
+- `:rename` - Renames an existing index (typically used as the final step in a create → drop → rename workflow for zero-downtime index replacement)
+- `:reindex` - Rebuilds an existing index with `REINDEX INDEX CONCURRENTLY`
+- `:vacuum` - Vacuums a table with `VACUUM`
 
 ## Index Creation Methods
 
@@ -38,6 +41,8 @@ This approach is preferred when:
 
 ```elixir
 @table_columns [:column1, :column2]
+# Optional: build a UNIQUE index
+@unique_index true
 ```
 
 This approach is simpler and more suitable when:
@@ -45,6 +50,178 @@ This approach is simpler and more suitable when:
 - No special conditions or expressions are needed
 - The index is not partial
 - Default column ordering is acceptable
+
+### 3. Rename Operations
+
+For rename operations, you don't use `@query_string` or `@table_columns`. Instead, you define the old and new index names and implement custom SQL:
+
+```elixir
+@old_index_name "transactions_2nd_created_contract_address_hash_with_pending_index_a"
+@new_index_name "transactions_created_contract_address_hash_with_pending_index_a"
+@operation_type :rename
+
+def db_index_operation do
+  case Repo.query("ALTER INDEX \"#{@old_index_name}\" RENAME TO \"#{@new_index_name}\";", [], timeout: :infinity) do
+    {:ok, _} ->
+      :ok
+    {:error, error} ->
+      Logger.error("Failed to rename index: #{inspect(error)}")
+      :error
+  end
+end
+```
+
+**Note:** For rename operations:
+- `index_name/0` should return the **new** (final) index name
+- The migration name will be `heavy_indexes_rename_{new_index_name_lowercase}`
+- Rename operations are typically dependent on a drop operation completing first
+- `db_index_operation_status/0` should check both old and new index existence to determine status
+
+### 4. Reindex Operations
+
+A reindex operation only needs the table, the index and the operation type; all the callbacks are generated:
+
+```elixir
+@table_name :token_transfers
+@index_name "token_transfers_token_contract_address_hash_token_ids_index"
+@operation_type :reindex
+```
+
+The migration name is `heavy_indexes_reindex_{lower_case_index_name}`.
+
+- If the index doesn't exist, the operation is completed without a rebuild.
+- A `REINDEX INDEX CONCURRENTLY` which was interrupted (e.g. by an application restart) leaves an invalid index with the `_ccnew` or `_ccold` suffix behind. Such leftovers of the index being rebuilt (matched by the name derived from the index name and by the index definition) are dropped before the rebuild is started again. Invalid indexes of the other operations on the table are left untouched, and the cleanup waits until the operation is ready to start: its dependencies are completed and no other heavy operation is running on the table.
+- The rebuild needs free disk space for a second copy of the index.
+
+### 5. Vacuum Operations
+
+A vacuum operation has no index. Instead of `@index_name`, it declares `@migration_name_suffix`, which tells one vacuum of the table from another:
+
+```elixir
+@table_name :token_transfers
+@operation_type :vacuum
+@migration_name_suffix "after_eip7708_sanitizing"
+```
+
+The migration name is `heavy_indexes_vacuum_{table_name}_{migration_name_suffix}`.
+
+A plain `VACUUM` skips index vacuuming when less than 2% of the table pages hold dead rows. If the goal is to remove the entries of the deleted rows from an index of a large table, follow the vacuum with a reindex operation of that index, which depends on the vacuum through `dependent_from_migrations/0`.
+
+### Completion of Reindex and Vacuum Operations
+
+A finished `REINDEX` or `VACUUM` cannot be told from the one which hasn't been started by looking at the DB schema, unlike a created or dropped index. That's why these operations record their completion in the `meta` of the migration status (`"db_operation_finished": true`) once the statement returns, and the migration is marked as completed based on it. If the application is restarted before that, the operation is run again from scratch.
+
+## Zero-Downtime Index Replacement Workflow
+
+When you need to replace an existing index with a modified version (different columns, sort order, WHERE clause, etc.), use the create → drop → rename workflow to ensure zero downtime:
+
+### Workflow Steps
+
+1. **Create** - Build a new index with a temporary name (e.g., using `_2nd_` prefix)
+2. **Drop** - Remove the old index (queries can now use the new index)
+3. **Rename** - Rename the temporary index to the original name (restores the original index name)
+
+### Example: Replacing `my_table_column_index`
+
+```elixir
+# Step 1: Create new index with temporary name
+defmodule Explorer.Migrator.HeavyDbIndexOperation.CreateMyTable2ndColumnIndex do
+  use Explorer.Migrator.HeavyDbIndexOperation
+  
+  @table_name :my_table
+  @index_name "my_table_2nd_column_index"  # Temporary name with _2nd_ prefix
+  @operation_type :create
+  
+  @query_string """
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS "#{@index_name}"
+  ON #{@table_name} (column_a, column_b DESC)
+  WHERE column_a IS NOT NULL;
+  """
+  
+  def dependent_from_migrations, do: []  # Or depend on previous migrations
+end
+
+# Step 2: Drop old index
+defmodule Explorer.Migrator.HeavyDbIndexOperation.DropMyTableColumnIndex do
+  use Explorer.Migrator.HeavyDbIndexOperation
+  
+  @table_name :my_table
+  @index_name "my_table_column_index"  # Original index name
+  @operation_type :drop
+  
+  def dependent_from_migrations do
+    # Wait for new index to be created
+    [CreateMyTable2ndColumnIndex.migration_name()]
+  end
+end
+
+# Step 3: Rename temporary index to original name
+defmodule Explorer.Migrator.HeavyDbIndexOperation.RenameMyTable2ndColumnIndex do
+  use Explorer.Migrator.HeavyDbIndexOperation
+  
+  @table_name :my_table
+  @old_index_name "my_table_2nd_column_index"
+  @new_index_name "my_table_column_index"  # Restore original name
+  @operation_type :rename
+  
+  def index_name, do: @new_index_name  # Return the final name
+  
+  def dependent_from_migrations do
+    # Wait for old index to be dropped
+    [DropMyTableColumnIndex.migration_name()]
+  end
+  
+  def db_index_operation do
+    case Repo.query("ALTER INDEX \"#{@old_index_name}\" RENAME TO \"#{@new_index_name}\";", [], timeout: :infinity) do
+      {:ok, _} -> 
+        :ok
+      {:error, error} -> 
+        Logger.error("Failed to rename: #{inspect(error)}")
+        :error
+    end
+  end
+  
+  def db_index_operation_status do
+    old_exists = HeavyDbIndexOperationHelper.db_index_exists_and_valid?(@old_index_name)
+    new_exists = HeavyDbIndexOperationHelper.db_index_exists_and_valid?(@new_index_name)
+    
+    cond do
+      # Completed: old gone, new exists
+      old_exists == %{exists?: false, valid?: nil} and 
+      new_exists == %{exists?: true, valid?: true} -> :completed
+      
+      # Not started: old exists, new doesn't
+      old_exists == %{exists?: true, valid?: true} and 
+      new_exists == %{exists?: false, valid?: nil} -> :not_initialized
+      
+      true -> :unknown
+    end
+  end
+  
+  def restart_db_index_operation do
+    # Rename back to old name to retry
+    case Repo.query("ALTER INDEX \"#{@new_index_name}\" RENAME TO \"#{@old_index_name}\";", [], timeout: :infinity) do
+      {:ok, _} -> :ok
+      {:error, error} -> 
+        Logger.error("Failed to reverse rename: #{inspect(error)}")
+        :error
+    end
+  end
+end
+```
+
+### Benefits of This Approach
+
+- **Zero Downtime** - The database always has an index available (either old or new)
+- **Safe Rollback** - If the new index is invalid, the old index is still available
+- **Query Compatibility** - Queries continue working throughout the migration
+- **Progressive Migration** - Each step completes independently with dependency tracking
+
+**Note:** For rename operations:
+- `index_name/0` should return the **new** (final) index name
+- The migration name will be `heavy_indexes_rename_{new_index_name_lowercase}`
+- Rename operations are typically dependent on a drop operation completing first
+- `db_index_operation_status/0` should check both old and new index existence to determine status
 
 ## Cache Management
 
@@ -77,41 +254,49 @@ end
    ```elixir
    defmodule Explorer.Migrator.HeavyDbIndexOperation.CreateYourNewIndex do
      use Explorer.Migrator.HeavyDbIndexOperation
-     
+
+     alias Explorer.Migrator.HeavyDbIndexOperation
+
      @table_name :your_table
      @index_name "your_index_name"
      @operation_type :create
-     
+
      # Choose one approach:
      @table_columns [:column1, :column2]
      # or
      @query_string """
-     CREATE INDEX ... 
+     CREATE INDEX ...
      """
-     
-     # The rest of the module is implementation of callbacks described below
+
+     # Only the callbacks that differ from the defaults need to be defined
+     @impl HeavyDbIndexOperation
+     def dependent_from_migrations, do: [SomeOtherMigration.migration_name()]
    end
    ```
 
-2. Required Callbacks:
+   For a plain `:drop` operation only `@table_name`, `@index_name` and `@operation_type :drop` are needed.
 
-   All callbacks must be implemented in your module, but many of them can delegate to helper functions:
+2. Callbacks and their defaults:
 
-   Basic callbacks (usually just return module attributes):
-   - `table_name/0` - Returns the table name (usually returns `@table_name`)
-   - `operation_type/0` - Returns `:create` or `:drop` (usually returns `@operation_type`)
-   - `index_name/0` - Returns the index name (usually returns `@index_name`)
-   
+   `use Explorer.Migrator.HeavyDbIndexOperation` generates a default implementation for every callback
+   the module does not define itself (see `Explorer.Migrator.HeavyDbIndexOperation.__before_compile__/1`).
+   Define a callback explicitly only when the default does not fit.
+
+   Basic callbacks (default: return the module attribute):
+   - `table_name/0` - Returns `@table_name`
+   - `operation_type/0` - Returns `@operation_type` (`:create`, `:drop`, or `:rename`)
+   - `index_name/0` - Returns `@index_name`. For `:rename` operations, define it to return the **new** index name
+
    Operation-specific callbacks:
-   - `dependent_from_migrations/0` - Returns list of migration names that must complete before this one
-   - `update_cache/0` - Updates the in-memory cache when migration completes
-   
-   Helper-delegating callbacks:
-   - `db_index_operation/0` - Executes the index creation/deletion. In most cases, enough to use `HeavyDbIndexOperationHelper.create_db_index/1` or `HeavyDbIndexOperationHelper.safely_drop_db_index/1`
-   - `check_db_index_operation_progress/0` - Checks if operation is in progress. In most cases, enough to use `HeavyDbIndexOperationHelper.check_db_index_operation_progress/2`. In order to build the query string, you can use `HeavyDbIndexOperationHelper.create_index_query_string/3` or `HeavyDbIndexOperationHelper.drop_index_query_string/1`.
-   - `db_index_operation_status/0` - Gets current operation status. In most cases, enough to use `HeavyDbIndexOperationHelper.db_index_creation_status/1` or `HeavyDbIndexOperationHelper.db_index_dropping_status/1`
-   - `restart_db_index_operation/0` - Handles operation restart. In most cases, enough to use `HeavyDbIndexOperationHelper.safely_drop_db_index/1`
-   - `running_other_heavy_migration_exists?/1` - Checks for conflicting migrations. In most cases, enough to use `MigrationStatus.running_other_heavy_migration_for_table_exists?/2`
+   - `dependent_from_migrations/0` - Returns list of migration names that must complete before this one (default: `[]`)
+   - `update_cache/0` - Updates the in-memory cache when migration completes (default: no-op)
+   - `running_other_heavy_migration_exists?/1` - Checks for conflicting migrations (default: `MigrationStatus.running_other_heavy_migration_for_table_exists?/2` on `@table_name`)
+
+   Index operation callbacks. Defaults are generated for `:create` operations that declare `@query_string` or `@table_columns` (optionally `@unique_index true`) and for `:drop` operations. `:rename` operations and any other custom operation (constraint validation, column removal, primary key change, ...) must implement all four:
+   - `db_index_operation/0` - Executes the index creation/deletion (default: `HeavyDbIndexOperationHelper.create_db_index/1` or `HeavyDbIndexOperationHelper.safely_drop_db_index/1`)
+   - `check_db_index_operation_progress/0` - Checks if operation is in progress (default: `HeavyDbIndexOperationHelper.check_db_index_operation_progress/2` with the create/drop query string). In order to build a custom query string, you can use `HeavyDbIndexOperationHelper.create_index_query_string/3` or `HeavyDbIndexOperationHelper.drop_index_query_string/1`.
+   - `db_index_operation_status/0` - Gets current operation status (default: `HeavyDbIndexOperationHelper.db_index_creation_status/1` or `HeavyDbIndexOperationHelper.db_index_dropping_status/1`)
+   - `restart_db_index_operation/0` - Handles operation restart (default: `HeavyDbIndexOperationHelper.safely_drop_db_index/1`)
 
 ## Configuration Updates
 
